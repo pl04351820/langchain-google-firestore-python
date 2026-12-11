@@ -1330,8 +1330,17 @@ def test_fake_enforces_firestore_write_and_query_rules() -> None:
 
 
 def test_checkpointer_is_importable_from_the_package() -> None:
+    # Before its first use the class is listed, but not loaded.
+    vars(langchain_google_firestore).pop("FirestoreCheckpointSaver", None)
+    assert "FirestoreCheckpointSaver" in dir(langchain_google_firestore)
+    assert "FirestoreVectorStore" in dir(langchain_google_firestore)
+
     assert (
         langchain_google_firestore.FirestoreCheckpointSaver is FirestoreCheckpointSaver
+    )
+    # Once loaded, the class is an ordinary attribute of the package.
+    assert vars(langchain_google_firestore)["FirestoreCheckpointSaver"] is (
+        FirestoreCheckpointSaver
     )
     assert "FirestoreCheckpointSaver" not in langchain_google_firestore.__all__
     with pytest.raises(AttributeError):
@@ -1339,8 +1348,15 @@ def test_checkpointer_is_importable_from_the_package() -> None:
 
 
 def test_package_still_works_without_the_langgraph_extra() -> None:
+    # Forget LangGraph and the module that imports it, then make LangGraph
+    # impossible to import, as it is when the extra is not installed.
     module = "langchain_google_firestore.langgraph_checkpoint"
-    with patch.dict(sys.modules, {module: None}):
+    with patch.dict(sys.modules):
+        for name in [name for name in sys.modules if name.startswith("langgraph")]:
+            del sys.modules[name]
+        del sys.modules[module]
+        sys.modules["langgraph"] = None  # type: ignore[assignment]
+
         namespace: Dict[str, Any] = {}
         exec("from langchain_google_firestore import *", namespace)
         assert "FirestoreVectorStore" in namespace
@@ -1349,3 +1365,12 @@ def test_package_still_works_without_the_langgraph_extra() -> None:
             ImportError, match=r"langchain-google-firestore\[langgraph\]"
         ):
             langchain_google_firestore.__getattr__("FirestoreCheckpointSaver")
+
+
+def test_another_import_error_is_not_blamed_on_the_extra() -> None:
+    module = "langchain_google_firestore.langgraph_checkpoint"
+    with patch.dict(sys.modules, {module: None}):
+        with pytest.raises(ImportError) as raised:
+            langchain_google_firestore.__getattr__("FirestoreCheckpointSaver")
+    assert "extra" not in str(raised.value)
+    assert raised.value.name == module

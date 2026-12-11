@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import TYPE_CHECKING, Any
+import importlib
+from typing import TYPE_CHECKING, Any, List
 
 from .chat_message_history import FirestoreChatMessageHistory
 from .document_loader import FirestoreLoader, FirestoreSaver
@@ -36,14 +37,28 @@ __all__ = [
 ]
 
 
+# The module of each class that is loaded on first access.
+_LANGGRAPH_EXPORTS = {"FirestoreCheckpointSaver": "langgraph_checkpoint"}
+
+
 def __getattr__(name: str) -> Any:
-    if name == "FirestoreCheckpointSaver":
-        try:
-            from .langgraph_checkpoint import FirestoreCheckpointSaver
-        except ImportError as exc:
-            raise ImportError(
-                "FirestoreCheckpointSaver requires the `langgraph` extra. "
-                "Install it with: `pip install langchain-google-firestore[langgraph]`"
-            ) from exc
-        return FirestoreCheckpointSaver
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = _LANGGRAPH_EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    try:
+        value = getattr(importlib.import_module(f".{module}", __name__), name)
+    except ModuleNotFoundError as exc:
+        # Only a missing LangGraph package means that the extra is not
+        # installed. Any other import error is raised as it is.
+        if (exc.name or "").split(".")[0] != "langgraph":
+            raise
+        raise ImportError(
+            f"{name} requires the `langgraph` extra. "
+            "Install it with: `pip install langchain-google-firestore[langgraph]`"
+        ) from exc
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> List[str]:
+    return sorted({*globals(), *_LANGGRAPH_EXPORTS})

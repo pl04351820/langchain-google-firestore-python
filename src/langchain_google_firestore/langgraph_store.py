@@ -101,6 +101,12 @@ _AFTER_KEYS = '"'
 _AFTER_SUBTREE = "%"
 _MAX_NAMESPACE_ID_BYTES = 1200
 _MAX_ITEM_ID_BYTES = 1400
+# The ID of a vector document ends in the number of the vector within its
+# item, always written with this many digits: sorted by ID, the vectors of an
+# item are then in the order of their numbers, and those from some number on
+# are one ID range.
+_VECTOR_NUMBER_DIGITS = 7
+_MAX_ITEM_VECTORS = 10**_VECTOR_NUMBER_DIGITS
 
 _NAME = "__name__"
 _DISTANCE_FIELD = "distance"
@@ -178,7 +184,7 @@ def _item_id(namespace: Sequence[str], key: str) -> str:
 
 
 def _vector_id(item_id: str, index: int) -> str:
-    return f"{item_id}{_KEY_MARK}{index:04d}"
+    return f"{item_id}{_KEY_MARK}{index:0{_VECTOR_NUMBER_DIGITS}d}"
 
 
 def _subtree_range(namespace: Sequence[str]) -> Tuple[str, str]:
@@ -582,7 +588,7 @@ class FirestoreStore(BaseStore):
     so that a namespace and everything below it is one range of document IDs::
 
         {collection}/$users$u1!profile        namespace ("users", "u1")
-        {collection}Vectors/$users$u1!profile!0000
+        {collection}Vectors/$users$u1!profile!0000000
 
     `get`, `put` and `delete` address the document directly, `search` reads an
     ID range, and `list_namespaces` walks the IDs. None of them needs an index.
@@ -729,6 +735,12 @@ class FirestoreStore(BaseStore):
                     if self._embeddings is not None
                     else []
                 )
+                if len(texts) > _MAX_ITEM_VECTORS:
+                    raise ValueError(
+                        f"Item {op.key!r} of {op.namespace} has {len(texts)} texts "
+                        f"to embed, more than the {_MAX_ITEM_VECTORS} vectors an "
+                        "item can have."
+                    )
                 latest[item_id] = _PendingPut(op, item_id, texts)
         return list(latest.values())
 
@@ -814,6 +826,7 @@ class FirestoreStore(BaseStore):
         after them, and the last write of an item wins.
         """
         checked = self._checked(ops)
+        pending = self._pending_puts(checked)
         collections = self._collections(self.client)
         items, vectors = collections
         now = _utcnow()
@@ -839,7 +852,7 @@ class FirestoreStore(BaseStore):
                 results[i] = self._list_namespaces_sync(op, items, now)
 
         self._refresh_sync(list(read.values()), vectors, now)
-        self._put_sync(self._pending_puts(checked), collections, now)
+        self._put_sync(pending, collections, now)
         return results
 
     def _got(
@@ -1029,6 +1042,7 @@ class FirestoreStore(BaseStore):
             return await asyncio.to_thread(self.batch, list(ops))
 
         checked = self._checked(ops)
+        pending = self._pending_puts(checked)
         collections = self._collections(self.async_client)
         items, vectors = collections
         now = _utcnow()
@@ -1054,7 +1068,7 @@ class FirestoreStore(BaseStore):
                 results[i] = await self._list_namespaces_async(op, items, now)
 
         await self._refresh_async(list(read.values()), vectors, now)
-        await self._put_async(self._pending_puts(checked), collections, now)
+        await self._put_async(pending, collections, now)
         return results
 
     async def _search_async(

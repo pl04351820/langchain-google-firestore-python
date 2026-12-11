@@ -538,12 +538,12 @@ def test_semantic_search_ranks_items_by_their_nearest_text(
 
     # One vector document per embedded text, tied to its item by a version.
     assert api.vector_ids() == [
-        "$docs$u1!a!0000",
-        "$docs$u1!b!0000",
-        "$docs$u2!c!0000",
-        "$other!d!0000",
+        "$docs$u1!a!0000000",
+        "$docs$u1!b!0000000",
+        "$docs$u2!c!0000000",
+        "$other!d!0000000",
     ]
-    vector = api.backend.docs[(VECTORS, "$docs$u1!a!0000")]
+    vector = api.backend.docs[(VECTORS, "$docs$u1!a!0000000")]
     item = api.item_doc("$docs$u1!a")
     assert vector == {
         "item": "$docs$u1!a",
@@ -596,31 +596,66 @@ def test_overwrite_and_delete_leave_no_stale_vectors(
     assert len(api.vector_ids()) == 3
 
     api.put(("d",), "doc", {"chunks": ["ddd"]})
-    assert api.vector_ids() == ["$d!doc!0000"]
+    assert api.vector_ids() == ["$d!doc!0000000"]
     assert api.search(("d",), query="bbb")[0].score == pytest.approx(0.0)
 
     # A vector that an interrupted or concurrent write left behind names an
     # older version of its item, or an item that is gone. Neither is matched.
-    current = api.backend.docs[(VECTORS, "$d!doc!0000")]
+    current = api.backend.docs[(VECTORS, "$d!doc!0000000")]
     leftover = {
         **current,
         "version": "older",
         "embedding": Vector([0.0, 1.0] + [0.0] * 6),
     }
-    api.backend.docs[(VECTORS, "$d!doc!0001")] = leftover
-    api.backend.docs[(VECTORS, "$d!gone!0000")] = {**leftover, "item": "$d!gone"}
+    api.backend.docs[(VECTORS, "$d!doc!0000001")] = leftover
+    api.backend.docs[(VECTORS, "$d!gone!0000000")] = {**leftover, "item": "$d!gone"}
     results = api.search(("d",), query="bbb")
     assert [(item.key, item.score) for item in results] == [("doc", pytest.approx(0.0))]
 
     # The next write of the item removes what was left of it.
     api.put(("d",), "doc", {"chunks": ["eee"]})
-    assert api.vector_ids() == ["$d!doc!0000", "$d!gone!0000"]
+    assert api.vector_ids() == ["$d!doc!0000000", "$d!gone!0000000"]
     api.put(("d",), "doc", {"chunks": ["eee", "fff"]}, index=False)
-    assert api.vector_ids() == ["$d!gone!0000"]
+    assert api.vector_ids() == ["$d!gone!0000000"]
     api.put(("d",), "doc", {"chunks": ["eee", "fff"]})
     api.delete(("d",), "doc")
-    assert api.vector_ids() == ["$d!gone!0000"]
+    assert api.vector_ids() == ["$d!gone!0000000"]
     assert api.item_ids() == []
+
+
+def test_an_item_with_over_ten_thousand_texts_keeps_all_its_vectors(
+    new_store: Callable[..., _Api],
+) -> None:
+    api = new_store(index=letter_index(["chunks[*]"]))
+    chunks = ["a"] * 10_001
+
+    def vectors() -> Tuple[int, int]:
+        """How many vectors are stored, and how many belong to the item."""
+        version = api.item_doc("$n!k")["vector_version"]
+        stored = [data for path, data in api.backend.docs.items() if path[0] == VECTORS]
+        return len(stored), sum(data["version"] == version for data in stored)
+
+    api.put(("n",), "k", {"chunks": chunks})
+    assert vectors() == (10_001, 10_001)
+    # With fewer texts, the vectors past the last one go, whatever their number.
+    api.put(("n",), "k", {"chunks": chunks[:2_000]})
+    assert api.vector_ids() == [f"$n!k!{number:07d}" for number in range(2_000)]
+    assert vectors() == (2_000, 2_000)
+
+
+def test_an_item_cannot_have_more_vectors_than_its_ids_can_number(
+    new_store: Callable[..., _Api], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(langgraph_store, "_MAX_ITEM_VECTORS", 3)
+    api = new_store(index=letter_index(["chunks[*]"]))
+    api.put(("n",), "three", {"chunks": ["a", "b", "c"]})
+
+    api.backend.reset_counters()
+    four = PutOp(("n",), "four", {"chunks": ["a", "b", "c", "d"]})
+    with pytest.raises(ValueError, match="4 texts to embed, more than the 3 vectors"):
+        api.batch([GetOp(("n",), "three"), four])
+    # The batch is refused before its get runs.
+    assert api.backend.rpcs == 0
 
 
 def test_semantic_search_with_a_filter_looks_past_the_nearest_items(
@@ -953,19 +988,19 @@ def test_ttl_is_stored_as_an_expiry_time(
     assert default["ttl_minutes"] == 60.0
     assert default["expires_at"] == clock.now + timedelta(minutes=60)
     assert (
-        api.backend.docs[(VECTORS, "$n!default!0000")]["expires_at"]
+        api.backend.docs[(VECTORS, "$n!default!0000000")]["expires_at"]
         == default["expires_at"]
     )
     assert api.item_doc("$n!short")["ttl_minutes"] == 5.0
     assert _expiry(api, "$n!short") == clock.now + timedelta(minutes=5)
     assert "ttl_minutes" not in api.item_doc("$n!forever")
     assert _expiry(api, "$n!forever") is None
-    assert "expires_at" not in api.backend.docs[(VECTORS, "$n!forever!0000")]
+    assert "expires_at" not in api.backend.docs[(VECTORS, "$n!forever!0000000")]
 
     # A put replaces the expiry: one without a TTL clears it.
     api.put(("n",), "short", {"text": "bbb"}, ttl=None)
     assert _expiry(api, "$n!short") is None
-    assert "expires_at" not in api.backend.docs[(VECTORS, "$n!short!0000")]
+    assert "expires_at" not in api.backend.docs[(VECTORS, "$n!short!0000000")]
 
 
 @pytest.mark.parametrize("omit_expired", [False, True])
@@ -1027,7 +1062,7 @@ def test_reading_an_item_pushes_back_its_expiry(
     def expires_in(key: str) -> float:
         item, vector = (
             _expiry(api, f"$n!{key}"),
-            api.backend.docs[(VECTORS, f"$n!{key}!0000")]["expires_at"],
+            api.backend.docs[(VECTORS, f"$n!{key}!0000000")]["expires_at"],
         )
         assert item == vector
         assert item is not None
@@ -1106,13 +1141,13 @@ def test_sweep_ttl_deletes_expired_items_and_their_vectors(
     clock.advance(minutes=2)
     assert api.sweep_ttl() == 1
     assert api.item_ids() == ["$n!b", "$n!c"]
-    assert api.vector_ids() == ["$n!b!0000", "$n!c!0000"]
+    assert api.vector_ids() == ["$n!b!0000000", "$n!c!0000000"]
 
     clock.advance(minutes=20)
     assert api.sweep_ttl() == 1
     assert api.sweep_ttl() == 0
     assert api.item_ids() == ["$n!c"]
-    assert api.vector_ids() == ["$n!c!0000"]
+    assert api.vector_ids() == ["$n!c!0000000"]
 
 
 # ---------------------------------------------------------------------------
@@ -1156,7 +1191,7 @@ def test_both_clients_read_the_same_data() -> None:
     assert _keys(found) == ["k"]
     assert sorted(backend.docs) == [
         ("Custom", "tenant", "Store", "$n!k"),
-        ("Custom", "tenant", "StoreVectors", "$n!k!0000"),
+        ("Custom", "tenant", "StoreVectors", "$n!k!0000000"),
     ]
     # LangGraph picks a store with `other.store or self.store`.
     assert store

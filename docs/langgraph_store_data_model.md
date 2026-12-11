@@ -12,7 +12,7 @@ calls behind each method, and what to know before relying on it.
 {collection}/                          default: LangGraphStore
   $users$u1!profile                    one document per item
 {collection}Vectors/                   only when the store has an index
-  $users$u1!profile!0000               one document per embedded text
+  $users$u1!profile!0000000               one document per embedded text
 ```
 
 ## Document IDs
@@ -146,6 +146,16 @@ Limits that come from Firestore:
   filter that passes fewer than `limit` of the 1,000 nearest comes back short.
 - Only cosine distance is used.
 
+One limit is the store's own: an item can have at most 10 million vectors. A
+vector document ID ends in the number of the vector within its item, written
+with seven digits, so that the vectors of an item sort by number.
+
+A store without an index never reads or writes the vector collection. If it
+overwrites or deletes an item that a store with an index wrote, the vectors of
+that item stay behind. Search ignores them, and the next `put` or `delete` of
+the item by a store with an index removes them. Give every store that writes
+to a collection the same `index`.
+
 The nearest-neighbour query needs a vector index on the vector collection,
 with `namespace_path` in front of the vector field. For 768 dimensions:
 
@@ -213,7 +223,10 @@ item and `expires_at` on its vectors. A `put` without a TTL clears them.
   single-field indexes, which the store never uses. An index exemption on
   `value` and `value_json` avoids that write cost.
 - `put` and `delete` on a store with an index run one extra key-only query per
-  item.
+  item. It finds the vectors that an earlier put left beyond the ones the new
+  put writes. The store cannot tell a new item from an old one without a read,
+  so a new item pays for the query too; it returns nothing and is billed as
+  one document read.
 - Reading an item that has a TTL writes its new expiry.
 
 ## What is not implemented

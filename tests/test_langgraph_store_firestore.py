@@ -210,9 +210,9 @@ def test_semantic_search(collection: str) -> None:
     assert store.search(("docs",), query="ddd")[0].score == pytest.approx(0.0, abs=1e-6)
     store.delete(("docs", "u1"), "a")
     assert _ids(client, vectors) == [
-        "$docs$u1!b!0000",
-        "$docs$u2!c!0000",
-        "$docs2!d!0000",
+        "$docs$u1!b!0000000",
+        "$docs$u2!c!0000000",
+        "$docs2!d!0000000",
     ]
 
     # A filter reaches past the nearest items.
@@ -287,12 +287,12 @@ def test_batch_and_ttl(collection: str) -> None:
     before = client.collection(collection).document("$n!kept").get().get("expires_at")
     store.get(("n",), "kept")
     after = client.collection(collection).document("$n!kept").get().get("expires_at")
-    vector = client.collection(collection + "Vectors").document("$n!kept!0000").get()
+    vector = client.collection(collection + "Vectors").document("$n!kept!0000000").get()
     assert after > before and vector.get("expires_at") == after
 
     assert store.sweep_ttl() == 1
     assert _ids(client, collection) == ["$n!k", "$n!kept"]
-    assert _ids(client, collection + "Vectors") == ["$n!k!0000", "$n!kept!0000"]
+    assert _ids(client, collection + "Vectors") == ["$n!k!0000000", "$n!kept!0000000"]
 
 
 @pytest.mark.asyncio
@@ -324,7 +324,9 @@ async def test_async_client(collection: str) -> None:
     assert _keys(await store.asearch(("docs",), query="aaa")) == ["c"]
     assert await store.asweep_ttl() == 0
     vectors = client.collection(collection + "Vectors")
-    assert sorted([snap.id async for snap in vectors.stream()]) == ["$docs$u2!c!0000"]
+    assert sorted([snap.id async for snap in vectors.stream()]) == [
+        "$docs$u2!c!0000000"
+    ]
 
 
 def test_graph_shares_memories_across_threads(collection: str) -> None:

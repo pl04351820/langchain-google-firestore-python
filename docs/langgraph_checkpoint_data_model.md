@@ -65,10 +65,9 @@ chunk raises `RuntimeError` on read instead of returning partial state.
 
 Writes are sent in batches of at most 500 documents and about 8 MB by the same
 count, in order, and the checkpoint document is always the last one. A
-checkpoint that needs
-several batches is not visible until the last batch commits. If a `put` fails
-part way, the chunks already written stay behind without a checkpoint
-document; `delete_thread` removes them.
+checkpoint that needs several batches is not visible until the last batch
+commits. If a `put` fails part way, the chunks already written stay behind
+without a checkpoint document; `delete_thread` removes them.
 
 Checkpoint metadata is not chunked. A checkpoint whose metadata and IDs alone
 take more than 900,000 bytes is rejected with `ValueError`.
@@ -95,6 +94,18 @@ if len(encoded.encode("utf-8")) > 1000:
 The raw values are also stored as fields on the checkpoint document, so
 nothing is ever decoded from a document ID. `thread_id` is converted with
 `str()` first.
+
+## Checkpoint IDs must sort by time
+
+The saver takes the checkpoint with the greatest `checkpoint_id` in a
+namespace as the latest one, and compares IDs as strings. `get_tuple` without
+an ID, the order of `list` and its `before` cursor, `prune` (which deletes
+what sorts before the latest checkpoint) and `delete_for_runs` (which looks at
+what sorts after a deleted one) all rely on it.
+
+LangGraph gives checkpoints UUIDv6 IDs, which sort by creation time. A
+checkpoint stored with another kind of ID has to sort the same way, or these
+methods pick the wrong checkpoints.
 
 ## Firestore calls per method
 
@@ -144,7 +155,20 @@ with no parent. The call is refused with `NotImplementedError`, and deletes
 nothing, when a later checkpoint that stays rebuilds a `DeltaChannel` value
 from older checkpoints. Deleting the latest runs of a thread is never refused.
 
-Neither method is a transaction. One that fails part way can be run again.
+Neither method is a transaction. A checkpoint is deleted parts first: its
+chunks and pending writes, then its document, in as many commits as that
+takes. The document is how a later call finds the checkpoint, so a call that
+stops part way can be run again and finishes the job. Until then the
+checkpoint is still listed with some of its parts missing: reading it raises
+`RuntimeError` when chunks are gone, and returns fewer pending writes when
+only writes are gone.
+
+Run one of `prune`, `delete_for_runs` and `delete_thread` on a thread at a
+time. The first two clear `parent_checkpoint_id` with an update, and Firestore
+rejects an update of a document that another call has deleted in the
+meantime. The call then stops with `NotFound` and can be run again. The update
+is deliberate: a merge would bring the deleted checkpoint back as a document
+with that one field.
 
 ## Indexes
 
@@ -189,7 +213,58 @@ A collection group query reads every collection named
 under a different `collection` are skipped on the client.
 
 The payload fields (`checkpoint_data`, `metadata_data`, `value_data`, `data`)
-are never queried, so they can be exempted from indexing.
+are never queried. A Standard edition database still indexes each of them
+twice by default, ascending and descending, on up to the first 1,500 bytes of
+the value. Exempt them to save that index storage and write work:
+
+```bash
+gcloud firestore indexes fields update checkpoint_data \
+    --collection-group=langgraph_checkpoints --disable-indexes
+gcloud firestore indexes fields update metadata_data \
+    --collection-group=langgraph_checkpoints --disable-indexes
+gcloud firestore indexes fields update value_data \
+    --collection-group=langgraph_writes --disable-indexes
+gcloud firestore indexes fields update data \
+    --collection-group=langgraph_chunks --disable-indexes
+```
+
+Add `--database=NAME` for a database other than the default one. With the
+Firebase CLI, the same exemptions go next to the `run_id` entry above:
+
+```json
+{
+  "indexes": [],
+  "fieldOverrides": [
+    {
+      "collectionGroup": "langgraph_checkpoints",
+      "fieldPath": "run_id",
+      "indexes": [
+        {"order": "ASCENDING", "queryScope": "COLLECTION"},
+        {"order": "ASCENDING", "queryScope": "COLLECTION_GROUP"}
+      ]
+    },
+    {
+      "collectionGroup": "langgraph_checkpoints",
+      "fieldPath": "checkpoint_data",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "langgraph_checkpoints",
+      "fieldPath": "metadata_data",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "langgraph_writes",
+      "fieldPath": "value_data",
+      "indexes": []
+    },
+    {"collectionGroup": "langgraph_chunks", "fieldPath": "data", "indexes": []}
+  ]
+}
+```
+
+An Enterprise edition database indexes nothing by default, so it has nothing
+to exempt.
 
 ## Clients
 
@@ -205,10 +280,11 @@ the ones the saver created itself; leaving a `with` or `async with` block on
 the saver does the same. A client passed to the constructor is never closed.
 A saver that has been closed creates a new client when it is used again.
 
-An asynchronous client is tied to the event loop it makes its first call on,
-so one saver cannot be shared between two `asyncio.run()` calls unless it is
-closed in between. `async with saver:` inside each run does that for a saver
-that creates its own client; pass a new `async_client` otherwise.
+An asynchronous client is tied to the event loop it makes its first call on.
+A saver that creates its own client can serve several `asyncio.run()` calls
+if each of them uses it inside `async with saver:`, which closes the client
+when the run ends. A saver that was given an `async_client` cannot: create one
+saver, with a new client, per run.
 
 A `collection` may be a path such as `tenants/acme/checkpoints`. Slashes at
 either end are ignored.
@@ -221,6 +297,10 @@ either end are ignored.
   `DeltaChannel`.
 - `prune` with `"keep_latest"` and `delete_for_runs` do not remove chunks left
   behind by a `put` that failed part way. `delete_thread` does.
+- Two writers that store the same regular pending write at the same moment
+  are kept apart only when the write goes out in one commit. When its chunks
+  take several commits (a value over about 8 MB, or several large values in
+  one call), the stored chunks may come from both writers.
 
 ## Costs to know about
 

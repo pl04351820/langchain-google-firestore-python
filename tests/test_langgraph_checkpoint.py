@@ -932,6 +932,69 @@ def test_prune_can_be_run_again_after_a_failure(api: _Api) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Deletions that stop part way, or that race
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("method", ["prune", "delete_for_runs"])
+def test_a_deletion_cut_short_fails_loudly_and_can_be_finished(
+    api: _Api, method: str
+) -> None:
+    # A checkpoint in chunks, with more pending writes than one commit deletes.
+    big = b"x" * (3 * MAX_DOCUMENT_BYTES // 2)
+    old = api.put(
+        _config(), _checkpoint("cp-1", {"blob": big}), _metadata(run_id="run-a")
+    )
+    api.put_writes(old, [(f"ch{i}", i) for i in range(WRITE_BATCH_SIZE + 100)], "t-1")
+    api.put(old, _checkpoint("cp-2", {"n": 2}), _metadata(run_id="run-b"))
+
+    def delete() -> None:
+        if method == "prune":
+            api.prune(["t1"])
+        else:
+            api.delete_for_runs(["run-a"])
+
+    api.store.reset_counters()
+    api.store.fail_commit_at = 2
+    with pytest.raises(RuntimeError, match="injected commit failure"):
+        delete()
+
+    # The checkpoint document is deleted last, so the checkpoint is still
+    # there. Its chunks are gone, and reading it says so.
+    assert _cp_path("t1", "", "cp-1") in api.store.docs
+    with pytest.raises(RuntimeError, match="Checkpoint 'cp-1' is incomplete"):
+        api.get_tuple(old)
+    assert api.must_get(_config()).checkpoint["id"] == "cp-2"
+
+    delete()
+    assert set(api.store.docs) == {_cp_path("t1", "", "cp-2")}
+    assert api.must_get(_config()).parent_config is None
+
+
+def test_a_deletion_that_loses_a_race_raises_and_can_be_run_again(api: _Api) -> None:
+    _put_run(api, "t1", "run-a", ["cp-1"])
+    _put_run(api, "t1", "run-b", ["cp-2"], parent="cp-1")
+    child = _cp_path("t1", "", "cp-2")
+
+    # Another call deletes cp-2 right after this one has read that cp-2 is
+    # about to lose its parent.
+    def delete_child() -> None:
+        del api.store.docs[child]
+
+    def after_the_run_query() -> None:
+        api.store.after_query_hook = delete_child
+
+    api.store.after_query_hook = after_the_run_query
+    with pytest.raises(NotFound, match="No document to update"):
+        api.delete_for_runs(["run-a"])
+    # The update did not bring cp-2 back, and nothing else was committed.
+    assert set(api.store.docs) == {_cp_path("t1", "", "cp-1")}
+
+    api.delete_for_runs(["run-a"])
+    assert not api.store.docs
+
+
+# ---------------------------------------------------------------------------
 # delete_for_runs
 # ---------------------------------------------------------------------------
 

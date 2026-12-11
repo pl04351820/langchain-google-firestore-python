@@ -673,7 +673,8 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     constructor is never closed.
 
     An asynchronous client belongs to the event loop it makes its first call
-    on. Use one saver, or at least one `async_client`, per `asyncio.run()`.
+    on. To use the saver in more than one `asyncio.run()`, let it create its
+    client and wrap each run in `async with saver:`.
     """
 
     def __init__(
@@ -1077,9 +1078,10 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     ) -> None:
         """Store a task's pending writes.
 
-        A regular write is stored once: storing it again keeps the first value,
-        also when two callers store it at the same time. Writes to the special
-        channels (errors, interrupts, ...) are replaced.
+        A regular write is stored once: storing it again keeps the first value.
+        Two callers that store it at the same moment are kept apart as long as
+        the write goes out in one commit. Writes to the special channels
+        (errors, interrupts, ...) are replaced.
         """
         if not writes:
             return
@@ -1181,6 +1183,9 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         be the ones deleted. Nothing is deleted in that case. Deleting the
         latest runs of a thread is never refused.
 
+        The call is not a transaction, and it should not run at the same time
+        as a `prune` or `delete_thread` of the same thread; see `prune`.
+
         Args:
             run_ids: The run IDs whose checkpoints should be deleted.
 
@@ -1276,7 +1281,12 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         Only checkpoints older than the one read as latest are deleted, so a
         run that appends to a thread while it is pruned loses nothing. Forking
         or replaying from a checkpoint while it is deleted is not safe. A prune
-        that fails midway can be run again.
+        that fails midway can be run again; until then, a checkpoint whose
+        deletion was cut short is still listed and may fail to load.
+
+        Run one `prune`, `delete_for_runs` or `delete_thread` on a thread at a
+        time. One that finds a checkpoint deleted under it stops with
+        `NotFound` and can be run again.
 
         `"keep_latest"` refuses threads that use a `DeltaChannel`, because
         LangGraph rebuilds such a channel from older checkpoints. If any of the

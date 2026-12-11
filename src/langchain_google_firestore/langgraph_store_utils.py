@@ -23,7 +23,7 @@ import operator
 import re
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple, cast
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, cast
 from urllib.parse import quote
 
 from google.api_core.exceptions import FailedPrecondition, NotFound
@@ -82,12 +82,13 @@ _MAX_ITEM_VECTORS = 10**_VECTOR_NUMBER_DIGITS
 
 _NAME = "__name__"
 _DISTANCE_FIELD = "distance"
-_RESERVED_FIELD_NAME = re.compile(r"__.*__")
+_RESERVED_FIELD_NAME = re.compile(r"__.*__", re.DOTALL)
 _MAX_NATIVE_DEPTH = 18
 # Firestore limits the path of a field: the names from the top of the document
-# down to the field, with one byte between them. An element of a list counts
-# as an empty name.
+# down to the field, with one byte between them. In the path of a field inside
+# a list, this name stands where the name of the list would.
 _MAX_FIELD_PATH_BYTES = 1500
+_LIST_NAME_IN_PATHS = "array"
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
 
 _RANGE_OPERATORS: Dict[str, Callable[[Any, Any], bool]] = {
@@ -100,7 +101,7 @@ _OPERATORS = {"$eq", "$ne", *_RANGE_OPERATORS}
 
 # How a commit fails when one of its writes finds its document changed:
 # NOT_FOUND for an `update` of a document that is gone, FAILED_PRECONDITION
-# for a delete of a document that was written again. Against a real database
+# for a write to a document that was written again. Against a real database
 # such a call has also been seen to end as RESOURCE_EXHAUSTED with Firestore's
 # code only in its status details; google-api-core raises ValueError for that
 # mismatch. A ValueError can have other causes, so none of these is taken at
@@ -138,6 +139,36 @@ def _check_labels(labels: Sequence[str]) -> None:
                 f"Invalid namespace label '{label}' found in {tuple(labels)}. "
                 "Namespace labels cannot contain periods ('.') or NUL bytes."
             )
+
+
+def _check_ttl(ttl: Optional[float]) -> None:
+    """Reject a TTL that gives no time to expire at."""
+    if ttl is None:
+        return
+    try:
+        _utcnow() + timedelta(minutes=ttl)
+    except (OverflowError, ValueError, TypeError) as error:
+        raise ValueError(
+            f"ttl must be a number of minutes that leads to a valid time, got {ttl!r}."
+        ) from error
+
+
+def _check_not_negative(name: str, count: Optional[int]) -> None:
+    if count is not None and count < 0:
+        raise ValueError(f"{name} must not be negative, got {count}.")
+
+
+def _check_listing(op: ListNamespacesOp) -> None:
+    """Reject a namespace listing that cannot be run."""
+    conditions = op.match_conditions or ()
+    for condition in conditions:
+        _check_labels(condition.path)
+        if condition.match_type not in ("prefix", "suffix"):
+            raise ValueError(f"Unsupported match type: {condition.match_type}")
+    # Fails for a prefix that is too long to be part of a document ID.
+    _listing_range(conditions)
+    _check_not_negative("offset", op.offset)
+    _check_not_negative("max_depth", op.max_depth)
 
 
 def _namespace_id(namespace: Sequence[str]) -> str:
@@ -179,11 +210,13 @@ def _id_range_query(
 ) -> Any:
     """Query the documents whose ID is in [start, end), in ID order.
 
-    With `after_start`, the range begins just after `start` instead.
+    With `after_start`, the range begins just after `start` instead. The
+    order is asked for: Enterprise edition returns documents in ID order only
+    when the query says so.
     """
     lower = FieldFilter(_NAME, ">" if after_start else ">=", collection.document(start))
     upper = FieldFilter(_NAME, "<", collection.document(end))
-    return collection.where(filter=lower).where(filter=upper)
+    return collection.where(filter=lower).where(filter=upper).order_by(_NAME)
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +230,8 @@ def _is_native(value: Any, depth: int = 0, path_bytes: int = len("value")) -> bo
     Firestore has no array directly inside an array, no empty or `__x__` map
     key, no integer beyond 64 bits, at most 20 levels of nesting, and no field
     path over 1,500 bytes. `path_bytes` is the size of the path down to
-    `value`; an item's value is the field `value` of its document.
+    `value`, or for a list down to its elements; an item's value is the field
+    `value` of its document.
     """
     if value is None or isinstance(value, (bool, float, str)):
         return True
@@ -214,13 +248,15 @@ def _is_native(value: Any, depth: int = 0, path_bytes: int = len("value")) -> bo
             key_path_bytes = path_bytes + 1 + len(key.encode("utf-8"))
             if key_path_bytes > _MAX_FIELD_PATH_BYTES:
                 return False
+            if isinstance(item, (list, tuple)):
+                key_path_bytes = path_bytes + 1 + len(_LIST_NAME_IN_PATHS)
             if not _is_native(item, depth + 1, key_path_bytes):
                 return False
         return True
     if isinstance(value, (list, tuple)):
         return all(
             not isinstance(item, (list, tuple))
-            and _is_native(item, depth + 1, path_bytes + 1)
+            and _is_native(item, depth + 1, path_bytes)
             for item in value
         )
     return False
@@ -284,6 +320,10 @@ def _check_filter(filter_: Optional[Dict[str, Any]]) -> None:
 
 
 def _check_condition(expected: Any) -> None:
+    if isinstance(expected, (list, tuple)):
+        for item in expected:
+            _check_condition(item)
+        return
     if not isinstance(expected, dict):
         return
     if any(str(key).startswith("$") for key in expected):
@@ -381,10 +421,8 @@ def _matches_namespace(condition: MatchCondition, namespace: Tuple[str, ...]) ->
         return False
     if condition.match_type == "prefix":
         pairs = zip(namespace, path)
-    elif condition.match_type == "suffix":
-        pairs = zip(reversed(namespace), reversed(path))
     else:
-        raise ValueError(f"Unsupported match type: {condition.match_type}")
+        pairs = zip(reversed(namespace), reversed(path))
     return all(wanted in ("*", label) for label, wanted in pairs)
 
 
@@ -415,6 +453,7 @@ class _NamespaceScan:
     def __init__(self, op: ListNamespacesOp, now: datetime, omit_expired: bool) -> None:
         self._conditions = op.match_conditions or ()
         self._max_depth = op.max_depth
+        self._limit = op.limit
         self._wanted = op.offset + op.limit
         self._offset = op.offset
         self._now = now
@@ -426,6 +465,8 @@ class _NamespaceScan:
 
     @property
     def done(self) -> bool:
+        if self._limit <= 0:
+            return True
         return len(self._found) >= self._wanted or self.start >= self.end
 
     @property
@@ -488,6 +529,28 @@ def _hit(snapshot: Any) -> _Hit:
     return _Hit(data["item"], data["version"], data[_DISTANCE_FIELD])
 
 
+def _is_current(snapshot: Any, hit: _Hit) -> bool:
+    """Whether an item, as it was read, has the vector that was found for it.
+
+    An item that was not read, or that is gone, has none.
+    """
+    if snapshot is None:
+        return False
+    return bool((snapshot.to_dict() or {}).get("vector_version") == hit.version)
+
+
+def _items_to_read(hits: Sequence[_Hit], snapshots: Dict[str, Any]) -> List[str]:
+    """IDs of the items of `hits` to read: those not read at the version found.
+
+    A search can take several rounds. An item that is written between two of
+    them has new vectors, which the snapshot of an earlier round does not match.
+    """
+    stale = {
+        hit.item_id for hit in hits if not _is_current(snapshots.get(hit.item_id), hit)
+    }
+    return sorted(stale)
+
+
 def _rank(
     hits: Sequence[_Hit],
     snapshots: Dict[str, Any],
@@ -505,9 +568,7 @@ def _rank(
     seen = set()
     for hit in hits:
         snapshot = snapshots.get(hit.item_id)
-        if snapshot is None or not snapshot.exists or hit.item_id in seen:
-            continue
-        if (snapshot.to_dict() or {}).get("vector_version") != hit.version:
+        if hit.item_id in seen or not _is_current(snapshot, hit):
             continue
         seen.add(hit.item_id)
         if _visible(snapshot, op, now, omit_expired):
@@ -573,31 +634,103 @@ class _PendingPut(NamedTuple):
     texts: List[Tuple[str, str]]
 
 
-def _refresh_writes(snapshot: Any, vectors: Any, now: datetime) -> List[_WriteOp]:
-    """Writes that push back the expiry of an item that was just read."""
-    data = snapshot.to_dict() or {}
-    expires_at = {"expires_at": now + timedelta(minutes=data["ttl_minutes"])}
-    writes: List[_WriteOp] = [("update", snapshot.reference, expires_at)]
-    for index in range(data.get("vector_count", 0)):
-        ref = vectors.document(_vector_id(snapshot.id, index))
-        writes.append(("update", ref, expires_at))
-    return writes
+class _Refresh(NamedTuple):
+    """An item that was read, and what pushes back its expiry."""
+
+    snapshot: Any
+    vector_refs: List[Any]
+    expires_at: datetime
 
 
-def _existing_refreshes(
-    groups: Sequence[List[_WriteOp]], existing: Set[str]
-) -> List[List[_WriteOp]]:
-    """Drop the refresh writes whose document is gone.
+def _refreshes(
+    snapshots: Sequence[Any], vectors: Optional[Any], now: datetime
+) -> List[_Refresh]:
+    """What pushes back the expiry of the items, of those read, that have a TTL.
 
-    `existing` holds the paths of the documents that are still there. The
-    first write of a group is the one of the item; when the item is gone, so
-    is the group.
+    `vectors` is the vector collection, or None for a store without an index,
+    which leaves that collection alone.
+    """
+    refreshes: List[_Refresh] = []
+    for snapshot in snapshots:
+        data = snapshot.to_dict() or {}
+        if data.get("ttl_minutes") is None:
+            continue
+        refs: List[Any] = []
+        if vectors is not None:
+            numbers = range(data.get("vector_count", 0))
+            refs = [vectors.document(_vector_id(snapshot.id, i)) for i in numbers]
+        expires_at = now + timedelta(minutes=data["ttl_minutes"])
+        refreshes.append(_Refresh(snapshot, refs, expires_at))
+    return refreshes
+
+
+def _refresh_refs(refreshes: Sequence[_Refresh]) -> List[Any]:
+    """References of the documents that the refreshes update."""
+    return [
+        ref
+        for refresh in refreshes
+        for ref in (refresh.snapshot.reference, *refresh.vector_refs)
+    ]
+
+
+def _refresh_batches(
+    firestore_client: Any, refreshes: Sequence[_Refresh], batch_size: int
+) -> List[Any]:
+    """Batches, of up to `batch_size` writes, that push back expiries.
+
+    The update of an item is rejected when the item was written since it was
+    read: the expiry to push back is no longer its own. An item and its
+    vectors share a batch when they fit in one, so that they are refreshed
+    together or not at all.
+    """
+    batches: List[Any] = []
+    room = 0
+    for snapshot, vector_refs, expires_at in refreshes:
+        unchanged = firestore_client.write_option(last_update_time=snapshot.update_time)
+        updates = [(snapshot.reference, unchanged)]
+        updates.extend((ref, None) for ref in vector_refs)
+        if len(updates) > room:
+            room = 0
+        for ref, option in updates:
+            if not room:
+                batches.append(firestore_client.batch())
+                room = batch_size
+            batches[-1].update(ref, {"expires_at": expires_at}, option=option)
+            room -= 1
+    return batches
+
+
+def _unchanged_refreshes(
+    refreshes: Sequence[_Refresh], update_times: Dict[str, Any]
+) -> List[_Refresh]:
+    """Drop the refreshes of items written since they were read.
+
+    `update_times` maps the path of each document that exists to the time it
+    was last written. The vectors that are gone are dropped from the rest.
     """
     return [
-        [write for write in group if write[1].path in existing]
-        for group in groups
-        if group[0][1].path in existing
+        refresh._replace(
+            vector_refs=[ref for ref in refresh.vector_refs if ref.path in update_times]
+        )
+        for refresh in refreshes
+        if update_times.get(refresh.snapshot.reference.path)
+        == refresh.snapshot.update_time
     ]
+
+
+def _expired_query(collection: Any, now: datetime, page_size: int) -> Any:
+    """Query a page of the documents that have expired, oldest expiry first.
+
+    The order is spelled out so that the next page can start after the last
+    document of this one, whatever has become of the documents by then.
+    """
+    return (
+        collection.where(filter=FieldFilter("expires_at", "<=", now))
+        .order_by("expires_at")
+        .order_by(_NAME)
+        .select(["expires_at"])
+        .limit(page_size)
+    )
 
 
 def _delete_if_unchanged(firestore_client: Any, snapshots: Sequence[Any]) -> Any:

@@ -41,6 +41,7 @@ from google.api_core.exceptions import (
     InvalidArgument,
     ResourceExhausted,
 )
+from google.cloud import firestore  # type: ignore
 from google.cloud.firestore_v1.vector import Vector  # type: ignore
 from langgraph.store.base import (
     GetOp,
@@ -55,7 +56,11 @@ from langgraph.store.base import (
 from letter_embeddings import LetterEmbeddings, cosine, letter_index
 
 import langchain_google_firestore
-from langchain_google_firestore import FirestoreStore, langgraph_store
+from langchain_google_firestore import (
+    FirestoreStore,
+    langgraph_checkpoint_utils,
+    langgraph_store,
+)
 from langchain_google_firestore.langgraph_store import (
     DEFAULT_COLLECTION,
     MAX_NEAREST_NEIGHBORS,
@@ -70,9 +75,11 @@ VECTORS = DEFAULT_COLLECTION + "Vectors"
 class _Api:
     """Drives one store through its sync methods or its async methods."""
 
-    def __init__(self, mode: str, **kwargs: Any) -> None:
+    def __init__(
+        self, mode: str, backend: Optional[FakeFirestore] = None, **kwargs: Any
+    ) -> None:
         self.mode = mode
-        self.backend = FakeFirestore()
+        self.backend = backend if backend is not None else FakeFirestore()
         if mode == "sync":
             kwargs["client"] = FakeClient(self.backend)
         else:
@@ -234,7 +241,11 @@ def _nested(levels: int) -> Any:
         {"k" * 1495: 1},
         {"\u9891" * 498 + "kk": 1},
         {"a" * 700: {"b" * 794: 1}},
+        # Inside a list, the name `array` stands for the list in the path.
         {"list": [{"k" * 1489: 1}]},
+        {"a": [{"k" * 1489: 1}]},
+        {"a": [{"b": [{"k" * 1483: 1}]}]},
+        {"__two\nlines__": 1},
     ],
     ids=[
         "nested-arrays",
@@ -247,6 +258,9 @@ def _nested(levels: int) -> Any:
         "long-name-in-bytes",
         "long-path",
         "long-path-through-a-list",
+        "long-path-through-a-list-with-a-short-name",
+        "long-path-through-two-lists",
+        "reserved-key-of-two-lines",
     ],
 )
 def test_a_value_firestore_cannot_hold_as_a_map_is_stored_as_json(
@@ -271,7 +285,14 @@ def test_a_field_path_of_1500_bytes_is_still_stored_as_a_map(
         "k" * 1494: 1,
         "\u9891" * 498: 2,
         "a" * 700: {"b" * 793: 3},
+        # A list counts the same in a path whatever its name.
         "list": [{"k" * 1488: 4}],
+        "a": [{"k" * 1488: 5}],
+        "a-longer-name": [{"k" * 1488: 6}],
+        "b": [{"a-longer-name": [{"k" * 1482: 7}]}],
+        # The path of what is in a list is not that of the list: this one is
+        # at the limit, and the map in it takes six bytes more.
+        "c" * 1490: {"d": [1, {}]},
     }
     api.put(("n",), "k", value)
     assert api.item_doc("$n!k")["value"] == value
@@ -467,6 +488,23 @@ _FILTERED: Dict[str, Dict[str, Any]] = {
 }
 
 
+def test_reads_ask_for_the_order_they_rely_on(new_store: Callable[..., _Api]) -> None:
+    api = new_store()
+    names = ("a", "b", "c")
+    api.batch(
+        [PutOp((name,), f"k{i:02d}", {"i": i}) for name in names for i in range(60)]
+    )
+    expected = [((name,), f"k{i:02d}") for name in names for i in range(60)]
+
+    # Enterprise edition returns documents in ID order only when asked to.
+    api.backend.orders_by_default = False
+    found = api.search((), limit=1000)
+    assert list(zip(_namespaces(found), _keys(found))) == expected
+    found = api.search((), filter={"i": {"$gte": 0}}, limit=1000)
+    assert list(zip(_namespaces(found), _keys(found))) == expected
+    assert api.list_namespaces() == [(name,) for name in names]
+
+
 @pytest.mark.parametrize(
     "filter_, expected",
     [
@@ -536,6 +574,8 @@ def test_search_filter(
         {"score": {"$in": [1, 2]}},
         {"score": {"$gt": 1, "plain": 2}},
         {"meta": {"lang": {"$regex": "e"}}},
+        {"tags": ["x", {"$regex": "e"}]},
+        {"meta": {"tags": [[{"$in": [1]}]]}},
     ],
 )
 def test_search_rejects_an_unknown_operator_before_reading_anything(
@@ -679,6 +719,50 @@ def test_overwrite_and_delete_leave_no_stale_vectors(
     assert api.item_ids() == []
 
 
+def test_an_item_is_written_with_its_vectors_in_one_commit(
+    new_store: Callable[..., _Api], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(langgraph_checkpoint_utils, "WRITE_BATCH_SIZE", 4)
+    api = new_store(index=letter_index(["chunks[*]"]))
+    api.put(("n",), "y", {"chunks": ["aaa", "bbb", "ccc"]})
+
+    api.backend.commit_log.clear()
+    api.batch(
+        [
+            PutOp(("n",), "x", {"chunks": ["ddd"]}),
+            # One vector where there were three: the other two are deleted.
+            PutOp(("n",), "y", {"chunks": ["eee"]}),
+            PutOp(("n",), "z", None),
+        ]
+    )
+    commits = [[path[-1] for path in commit] for commit in api.backend.commit_log]
+    assert commits == [
+        ["$n!x!0000000", "$n!x"],
+        ["$n!y!0000000", "$n!y", "$n!y!0000001", "$n!y!0000002"],
+        ["$n!z"],
+    ]
+
+
+def test_a_batch_that_stops_part_way_leaves_every_item_whole(
+    new_store: Callable[..., _Api], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(langgraph_checkpoint_utils, "WRITE_BATCH_SIZE", 3)
+    api = new_store(index=letter_index())
+    api.put(("n",), "y", {"text": "bbb"})
+
+    api.backend.reset_counters()
+    api.backend.fail_commit_at = 2
+    puts = [PutOp(("n",), "x", {"text": "aaa"}), PutOp(("n",), "y", {"text": "ccc"})]
+    with pytest.raises(RuntimeError, match="injected commit failure"):
+        api.batch(puts)
+
+    # The first item is stored. The second is as it was, and is still found
+    # by its text: its vector was not replaced ahead of its document.
+    (found,) = api.search(("n",), query="bbb", limit=1)
+    assert (found.key, found.value, found.score) == ("y", {"text": "bbb"}, 1.0)
+    assert _keys(api.search(("n",), query="aaa", limit=1)) == ["x"]
+
+
 def test_an_item_with_over_ten_thousand_texts_keeps_all_its_vectors(
     new_store: Callable[..., _Api],
 ) -> None:
@@ -743,6 +827,31 @@ def test_semantic_search_with_a_filter_looks_past_the_nearest_items(
     assert len(api.search(("n",), query="aaaa", limit=MAX_NEAREST_NEIGHBORS)) == 60
 
 
+def test_semantic_search_finds_an_item_written_while_it_looks_further(
+    new_store: Callable[..., _Api],
+) -> None:
+    api = new_store(index=letter_index())
+    puts = [
+        PutOp(("n",), f"skip{i:02d}", {"text": "aaaa", "kind": "skip"})
+        for i in range(25)
+    ]
+    puts.append(PutOp(("n",), "a-first", {"text": "aaaa", "kind": "keep", "rev": 1}))
+    api.batch(puts)
+    other = FirestoreStore(
+        client=FakeClient(api.backend), index=letter_index()  # type: ignore[arg-type]
+    )
+
+    def write_again() -> None:
+        other.put(("n",), "a-first", {"text": "aaaa", "kind": "keep", "rev": 2})
+
+    # The 20 nearest vectors hold one item that passes the filter, so the
+    # search asks for more. By then the item has new vectors.
+    api.backend.after_get_all_hook = write_again
+    results = api.search(("n",), query="aaaa", filter={"kind": "keep"}, limit=2)
+    assert [item.value["rev"] for item in results] == [2]
+    assert api.backend.nearest_limits == [20, 80]
+
+
 def test_an_item_with_many_vectors_counts_once(new_store: Callable[..., _Api]) -> None:
     api = new_store(index=letter_index(["chunks[*]"]))
     api.put(("n",), "long", {"chunks": ["a" * i + "b" for i in range(1, 26)]})
@@ -784,6 +893,20 @@ def test_embedding_dimensions_are_checked(new_store: Callable[..., _Api]) -> Non
         api.put(("n",), "k", {"text": "aaa"})
     with pytest.raises(ValueError, match="vector of 8 dimensions"):
         api.search(("n",), query="aaa")
+    assert not api.backend.docs
+
+
+def test_the_embedding_function_must_return_a_vector_for_every_text(
+    new_store: Callable[..., _Api],
+) -> None:
+    class Forgetful(LetterEmbeddings):
+        def embed_documents(self, texts: List[str]) -> List[List[float]]:
+            return super().embed_documents(texts)[:-1]
+
+    api = new_store(index={"dims": 8, "embed": Forgetful(), "fields": ["text"]})
+    puts = [PutOp(("n",), "a", {"text": "aaa"}), PutOp(("n",), "b", {"text": "bbb"})]
+    with pytest.raises(ValueError, match="returned 1 vectors for 2 texts"):
+        api.batch(puts)
     assert not api.backend.docs
 
 
@@ -891,6 +1014,16 @@ def test_list_namespaces_only_lists_namespaces_that_hold_items(
     api.delete(("a",), "k")
     api.get(("c",), "never stored")
     assert api.list_namespaces() == [("b",)]
+
+
+def test_list_namespaces_with_no_room_for_results_reads_nothing(
+    new_store: Callable[..., _Api],
+) -> None:
+    api = new_store()
+    api.put(("a",), "k", {})
+    api.backend.reset_counters()
+    assert api.list_namespaces(limit=0, offset=5) == []
+    assert api.backend.rpcs == 0
 
 
 def test_list_namespaces_reads_one_page_per_namespace(
@@ -1021,6 +1154,23 @@ def test_batch_checks_every_op_before_running_any(
         api.batch([ListNamespacesOp(match_conditions=(condition,))])
     with pytest.raises(ValueError, match="Unknown operation type"):
         api.batch([PutOp(("ok",), "k", {"v": 1}), "not an op"])
+    middle = MatchCondition("middle", ("a",))  # type: ignore[arg-type]
+    long_prefix = MatchCondition("prefix", ("a" * 1300,))
+    refused = [
+        (ListNamespacesOp(match_conditions=(middle,)), "Unsupported match type"),
+        (ListNamespacesOp(match_conditions=(long_prefix,)), "too long"),
+        (ListNamespacesOp(offset=-1), "offset must not be negative"),
+        (ListNamespacesOp(max_depth=-1), "max_depth must not be negative"),
+        (SearchOp(("ok",), offset=-1), "offset must not be negative"),
+        (PutOp(("ok",), "k", {}, ttl=float("nan")), "ttl must be a number"),
+        (PutOp(("ok",), "k", {}, ttl=float("inf")), "ttl must be a number"),
+        # More minutes than there are before the year 10000.
+        (PutOp(("ok",), "k", {}, ttl=1e12), "ttl must be a number"),
+        (PutOp(("ok",), "k", {}, ttl="soon"), "ttl must be a number"),  # type: ignore[arg-type]
+    ]
+    for op, message in refused:
+        with pytest.raises(ValueError, match=message):
+            api.batch([GetOp(("ok",), "k"), op])
     assert api.backend.rpcs == 0
 
     # The public methods apply the stricter rules of `BaseStore.put`.
@@ -1028,6 +1178,9 @@ def test_batch_checks_every_op_before_running_any(
         api.put(("langgraph",), "k", {})
     with pytest.raises(InvalidNamespaceError):
         api.put((), "k", {})
+    # A delete only names an item, and none is in the empty namespace.
+    api.delete((), "k")
+    assert not api.backend.docs
     # A wildcard and the empty prefix are fine.
     assert api.batch(
         [
@@ -1250,6 +1403,115 @@ def test_refreshing_leaves_the_vectors_of_an_item_that_is_gone(
     }
 
 
+@pytest.mark.parametrize("new_ttl", [None, 30])
+def test_refreshing_leaves_an_item_that_was_written_since_it_was_read(
+    new_store: Callable[..., _Api], clock: _Clock, new_ttl: Optional[int]
+) -> None:
+    api = new_store(index=letter_index())
+    api.put(("n",), "a", {"text": "aaa"}, ttl=10)
+    api.put(("n",), "b", {"text": "bbb"}, ttl=10)
+    clock.advance(minutes=5)
+    other = FirestoreStore(
+        client=FakeClient(api.backend), index=letter_index()  # type: ignore[arg-type]
+    )
+
+    def write_again() -> None:
+        other.put(("n",), "a", {"text": "aaa"}, ttl=new_ttl)
+
+    # Runs right after the search has read the items.
+    api.backend.after_query_hook = write_again
+    assert _keys(api.search(("n",))) == ["a", "b"]
+
+    # `a` keeps the expiry of its new put. The refresh would have given it
+    # the ten minutes it had when it was read.
+    expected = None if new_ttl is None else clock.now + timedelta(minutes=new_ttl)
+    assert _expiry(api, "$n!a") == expected
+    assert api.backend.docs[(VECTORS, "$n!a!0000000")].get("expires_at") == expected
+    assert _expiry(api, "$n!b") == clock.now + timedelta(minutes=10)
+
+
+def test_refreshing_survives_an_item_deleted_and_put_again_since_it_was_read(
+    new_store: Callable[..., _Api], clock: _Clock
+) -> None:
+    api = new_store()
+    api.put(("n",), "a", {}, ttl=10)
+    api.put(("n",), "b", {}, ttl=10)
+    clock.advance(minutes=5)
+    other = FirestoreStore(client=FakeClient(api.backend))  # type: ignore[arg-type]
+    api.backend.reset_counters()
+
+    def delete_a() -> None:
+        del api.backend.docs[(DEFAULT_COLLECTION, "$n!a")]
+
+    def put_a_again() -> None:
+        # Once the refresh has been rejected, before the look at what is left.
+        if api.backend.commits == 1:
+            api.backend.before_rpc_hook = None
+            other.put(("n",), "a", {}, ttl=30)
+
+    api.backend.after_query_hook = delete_a
+    api.backend.before_rpc_hook = put_a_again
+    assert _keys(api.search(("n",))) == ["a", "b"]
+    assert _expiry(api, "$n!a") == clock.now + timedelta(minutes=30)
+    assert _expiry(api, "$n!b") == clock.now + timedelta(minutes=10)
+
+
+def test_an_item_and_its_vectors_are_refreshed_in_one_commit(
+    new_store: Callable[..., _Api], clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(langgraph_store, "WRITE_BATCH_SIZE", 4)
+    api = new_store(index=letter_index(["chunks[*]"]))
+    api.put(("n",), "a", {"chunks": ["aaa", "bbb"]}, ttl=10)
+    api.put(("n",), "b", {"chunks": ["ccc"]}, ttl=10)
+    api.put(("n",), "c", {"chunks": list("abcdef")}, ttl=10)
+    clock.advance(minutes=5)
+
+    api.backend.commit_log.clear()
+    api.search(("n",))
+    commits = [
+        [path[-1].removeprefix("$n!") for path in commit]
+        for commit in api.backend.commit_log
+    ]
+    assert commits == [
+        ["a", "a!0000000", "a!0000001"],
+        ["b", "b!0000000"],
+        # Seven writes take two commits of four.
+        ["c", "c!0000000", "c!0000001", "c!0000002"],
+        ["c!0000003", "c!0000004", "c!0000005"],
+    ]
+
+
+def test_a_store_without_an_index_leaves_the_vector_collection_alone(
+    new_store: Callable[..., _Api], clock: _Clock
+) -> None:
+    indexed = new_store(index=letter_index())
+    indexed.put(("n",), "read", {"text": "aaa"}, ttl=10)
+    indexed.put(("n",), "expired", {"text": "bbb"}, ttl=1)
+    vectors = {
+        path: dict(data)
+        for path, data in indexed.backend.docs.items()
+        if path[0] == VECTORS
+    }
+    clock.advance(minutes=5)
+
+    plain = new_store(backend=indexed.backend)
+    plain.backend.reset_counters()
+    assert plain.get(("n",), "read") is not None
+    assert plain.sweep_ttl() == 1
+    assert plain.item_ids() == ["$n!read"]
+    assert _expiry(plain, "$n!read") == clock.now + timedelta(minutes=10)
+
+    counters = (
+        plain.backend.reads,
+        plain.backend.projected_reads,
+        plain.backend.writes,
+        plain.backend.deletes,
+    )
+    assert [counter[VECTORS] for counter in counters] == [0, 0, 0, 0]
+    assert len(vectors) == 2
+    assert all(plain.backend.docs[path] == data for path, data in vectors.items())
+
+
 @pytest.mark.parametrize(
     "error, rpcs",
     [
@@ -1340,13 +1602,13 @@ def test_sweep_ttl_deletes_a_page_at_a_time(
     api.backend.reset_counters()
     assert api.sweep_ttl() == 5
     assert api.item_ids() == ["$n!kept"]
-    # Three pages of items, each read in full and then deleted in a commit of
-    # its own, and one empty page of vectors.
-    assert (api.backend.rpcs, api.backend.commits) == (7, 3)
+    # Three pages of items, each read and then deleted in a commit of its
+    # own. The last page is not full, so no query follows it.
+    assert (api.backend.rpcs, api.backend.commits) == (6, 3)
     assert all(len(commit) <= 2 for commit in api.backend.commit_log[-3:])
 
 
-def test_sweep_ttl_stops_at_a_page_it_can_delete_nothing_of(
+def test_sweep_ttl_goes_on_past_a_page_it_can_delete_nothing_of(
     new_store: Callable[..., _Api], clock: _Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(langgraph_store, "WRITE_BATCH_SIZE", 2)
@@ -1359,11 +1621,12 @@ def test_sweep_ttl_stops_at_a_page_it_can_delete_nothing_of(
         other.batch([PutOp(("n",), key, {}, ttl=-1) for key in ("a", "b")])
 
     # The first page is written again, still expired, before it is deleted.
+    # The sweep leaves it alone and goes on to the page after it.
     api.backend.after_query_hook = rewrite_as_expired
-    assert api.sweep_ttl() == 0
-    assert api.item_ids() == ["$n!a", "$n!b", "$n!c"]
+    assert api.sweep_ttl() == 1
+    assert api.item_ids() == ["$n!a", "$n!b"]
     # The next sweep finds them unchanged and deletes them.
-    assert api.sweep_ttl() == 3
+    assert api.sweep_ttl() == 2
 
 
 @pytest.mark.parametrize(
@@ -1505,6 +1768,27 @@ def test_close_closes_only_the_clients_the_store_created() -> None:
         assert store.client is unused and store.async_client is unused
         asyncio.run(store.aclose())
         assert store._client is None and store._async_client is None
+
+
+def test_aclose_closes_the_sync_client_when_the_async_one_fails_to_close() -> None:
+    module = "langchain_google_firestore.langgraph_store"
+    with (
+        patch(f"{module}.client_with_user_agent", side_effect=lambda *_: FakeClient()),
+        patch(
+            f"{module}.async_client_with_user_agent",
+            side_effect=lambda *_: FakeAsyncClient(),
+        ),
+    ):
+        store = FirestoreStore()
+        sync_client, async_client = store.client, store.async_client
+
+        async def fail() -> None:
+            raise RuntimeError("Event loop is closed")
+
+        async_client._transport.close = fail  # type: ignore[attr-defined]
+        with pytest.raises(RuntimeError, match="Event loop is closed"):
+            asyncio.run(store.aclose())
+        assert sync_client._transport.closed  # type: ignore[attr-defined]
 
 
 def test_slashes_around_the_collection_name_are_ignored() -> None:

@@ -134,6 +134,8 @@ def test_items_round_trip_with_awkward_names_and_values(collection: str) -> None
     assert second.updated_at > first.updated_at
     store.delete(("a",), "_b")
     assert store.get(("a",), "_b") is None
+    # No put can have stored this one; deleting it is fine all the same.
+    store.delete((), "k")
 
 
 def test_field_names_up_to_firestores_limit_are_stored_as_a_map(
@@ -142,17 +144,25 @@ def test_field_names_up_to_firestores_limit_are_stored_as_a_map(
     client = sync_client()
     store = FirestoreStore(collection, client=client)
     # The path of a field may take 1,500 bytes: `value`, a separator and the
-    # names below it. An element of a list counts as an empty name.
+    # names below it. Inside a list, the name `array` stands where the name
+    # of the list would.
     fits = {
         "k" * 1494: 1,
         "\u9891" * 498: 2,
         "a" * 700: {"b" * 793: 3},
         "list": [{"k" * 1488: 4}],
+        "a": [{"k" * 1488: 5}],
+        "a-longer-name": [{"k" * 1488: 6}],
+        "b": [{"a-longer-name": [{"k" * 1482: 7}]}],
+        "c" * 1490: {"d": [1, {}]},
     }
     too_long: List[Dict[str, Any]] = [
         {"k" * 1495: 1},
         {"a" * 700: {"b" * 794: 3}},
         {"list": [{"k" * 1489: 4}]},
+        {"a": [{"k" * 1489: 5}]},
+        {"b": [{"a-longer-name": [{"k" * 1483: 7}]}]},
+        {"__two\nlines__": 8},
     ]
     store.put(("n",), "fits", fits)
     for i, value in enumerate(too_long):
@@ -369,6 +379,62 @@ def test_reading_an_item_refreshes_it_without_a_vector_that_is_gone(
     for vector_id in _ids(client, vectors):
         vector = client.collection(vectors).document(vector_id).get()
         assert vector.get("expires_at") > before
+
+
+def test_reading_an_item_leaves_the_expiry_of_one_written_meanwhile(
+    collection: str, new_store: Any
+) -> None:
+    client = sync_client()
+    store = new_store(index=letter_index())
+    writer = FirestoreStore(collection, client=client, index=letter_index())
+    writer.put(("n",), "a", {"text": "aaa"}, ttl=60)
+    writer.put(("n",), "b", {"text": "bbb"}, ttl=60)
+    before = client.collection(collection).document("$n!b").get().get("expires_at")
+
+    refresh_batches = langgraph_store._refresh_batches
+    written: List[str] = []
+
+    def write_first(*args: Any) -> Any:
+        # The search has read the items, and is about to refresh them.
+        if not written:
+            written.append("a")
+            writer.put(("n",), "a", {"text": "aaa"}, ttl=None)
+        return refresh_batches(*args)
+
+    with patch.object(langgraph_store, "_refresh_batches", write_first):
+        if store._has_sync_client:
+            found = store.search(("n",))
+        else:
+            found = asyncio.run(store.asearch(("n",)))
+    assert _keys(found) == ["a", "b"]
+
+    # `a` has no expiry since its last put, and gets none from the refresh.
+    item = client.collection(collection).document("$n!a").get().to_dict()
+    vector = client.collection(collection + "Vectors").document("$n!a!0000000").get()
+    assert "expires_at" not in item and "expires_at" not in vector.to_dict()
+    after = client.collection(collection).document("$n!b").get().get("expires_at")
+    assert after > before
+
+
+def test_sweep_deletes_page_after_page(
+    collection: str, new_store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(langgraph_store, "WRITE_BATCH_SIZE", 2)
+    client = sync_client()
+    store = new_store(index=letter_index())
+    writer = FirestoreStore(collection, client=client, index=letter_index())
+    # 0.02 minutes is 1.2 seconds.
+    writer.batch([PutOp(("n",), f"k{i}", {"text": "aaa"}, ttl=0.02) for i in range(5)])
+    writer.put(("n",), "kept", {"text": "bbb"}, ttl=60)
+    time.sleep(1.5)
+
+    if store._has_sync_client:
+        deleted = store.sweep_ttl()
+    else:
+        deleted = asyncio.run(store.asweep_ttl())
+    assert deleted == 5
+    assert _ids(client, collection) == ["$n!kept"]
+    assert _ids(client, collection + "Vectors") == ["$n!kept!0000000"]
 
 
 def test_sweep_spares_an_item_that_is_read_meanwhile(

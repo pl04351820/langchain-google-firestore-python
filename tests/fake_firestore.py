@@ -88,10 +88,11 @@ def document_size(path: Path, data: Dict[str, Any]) -> int:
     return name + _value_size(data) + 32
 
 
-_RESERVED_FIELD_NAME = re.compile(r"__.*__")
+_RESERVED_FIELD_NAME = re.compile(r"__.+__", re.DOTALL)
 # The path of a field is the names from the top of the document down to it,
-# with one byte between them; an element of an array counts as an empty name.
-# The Firestore emulator rejects a document with a longer path.
+# with one byte between them. In the path of a field inside an array, the
+# name "array" stands where the name of the array would. The Firestore
+# emulator rejects a document with a longer path.
 MAX_FIELD_PATH_BYTES = 1500
 
 
@@ -116,12 +117,14 @@ def _check_storable(value: Any, path_bytes: int = -1, in_array: bool = False) ->
                 raise InvalidArgument(
                     "Property value contains an invalid nested entity."
                 )
+            if isinstance(item, (list, tuple)):
+                key_path_bytes = path_bytes + 1 + len("array")
             _check_storable(item, key_path_bytes)
     elif isinstance(value, (list, tuple)):
         if in_array:
             raise InvalidArgument("Property value contains an invalid nested entity.")
         for item in value:
-            _check_storable(item, path_bytes + 1, in_array=True)
+            _check_storable(item, path_bytes, in_array=True)
 
 
 def _resolved(data: Dict[str, Any], now: datetime) -> Dict[str, Any]:
@@ -165,6 +168,10 @@ class FakeFirestore:
         self.group_queries: List[Tuple[str, Tuple[str, ...]]] = []
         # How many neighbours each nearest-neighbour query asked for.
         self.nearest_limits: List[int] = []
+        # Whether a query that asks for no order gets its documents by ID
+        # all the same. Standard edition does that; Enterprise edition
+        # promises no order that the query does not ask for.
+        self.orders_by_default = True
         self.reset_counters()
 
     def reset_counters(self) -> None:
@@ -234,13 +241,18 @@ class FakeFirestore:
         self,
         col_path: Path,
         filters: Sequence[Any],
-        order_by: Optional[Tuple[str, str]],
+        orders: Sequence[Tuple[str, str]],
         limit: Optional[int],
         projection: Optional[List[str]],
         group: bool = False,
         offset: int = 0,
+        start_after: Optional[Tuple[Any, ...]] = None,
     ) -> List[_Row]:
-        """Run a query on one collection, or on every collection with its ID."""
+        """Run a query on one collection, or on every collection with its ID.
+
+        `start_after` is the position, in the fields of `orders`, that the
+        results come after.
+        """
         self.begin_rpc()
         depth = len(col_path)
         for flt in filters:
@@ -263,14 +275,18 @@ class FakeFirestore:
             )
             and _matches(path, data, filters)
         ]
-        if order_by is None:
-            rows.sort(key=lambda row: row[0])
-        else:
-            field, direction = order_by
+        rows.sort(key=lambda row: row[0], reverse=not self.orders_by_default)
+        for field, direction in reversed(orders):
             rows.sort(
-                key=lambda row: str(row[1].get(field, "")),
+                key=lambda row: _order_value(row, field, as_text=True),
                 reverse=direction == firestore.Query.DESCENDING,
             )
+        if start_after is not None:
+            rows = [
+                row
+                for row in rows
+                if tuple(_order_value(row, field) for field, _ in orders) > start_after
+            ]
         rows = rows[offset:]
         if limit is not None:
             rows = rows[:limit]
@@ -376,6 +392,16 @@ class FakeFirestore:
         self.commit_log.append([path for _, path, _ in ops])
 
 
+def _order_value(
+    row: Tuple[Path, Dict[str, Any]], field: str, as_text: bool = False
+) -> Any:
+    """What a query orders a document by: its path, or the value of a field."""
+    path, data = row
+    if field == "__name__":
+        return path
+    return str(data.get(field, "")) if as_text else data.get(field)
+
+
 def _matches(path: Path, data: Dict[str, Any], filters: Sequence[Any]) -> bool:
     for flt in filters:
         value: Any
@@ -448,29 +474,32 @@ class _QueryState:
         store: FakeFirestore,
         col_path: Path,
         filters: Sequence[Any] = (),
-        order: Optional[Tuple[str, str]] = None,
+        orders: Sequence[Tuple[str, str]] = (),
         limit_count: Optional[int] = None,
         projection: Optional[List[str]] = None,
         group: bool = False,
         offset_count: int = 0,
+        cursor: Optional[Tuple[Any, ...]] = None,
     ) -> None:
         self._store = store
         self._col_path = col_path
         self._filters = list(filters)
-        self._order = order
+        self._orders = list(orders)
         self._limit = limit_count
         self._projection = projection
         self._group = group
         self._offset = offset_count
+        self._cursor = cursor
 
     def _derive(self, **changes: Any) -> Any:
         state: Dict[str, Any] = {
             "filters": self._filters,
-            "order": self._order,
+            "orders": self._orders,
             "limit_count": self._limit,
             "projection": self._projection,
             "group": self._group,
             "offset_count": self._offset,
+            "cursor": self._cursor,
         }
         state.update(changes)
         return self._query_class()(self._store, self._col_path, **state)
@@ -482,7 +511,26 @@ class _QueryState:
         return self._derive(filters=[*self._filters, filter])
 
     def order_by(self, field: str, direction: str = firestore.Query.ASCENDING) -> Any:
-        return self._derive(order=(field, direction))
+        return self._derive(orders=[*self._orders, (field, direction)])
+
+    def start_after(self, snapshot: FakeSnapshot) -> Any:
+        """Continue after a document that an earlier page of the query returned.
+
+        Like the Firestore client, this takes the position from the fields
+        the query is ordered by, which the snapshot must hold.
+        """
+        assert self._orders, "the fake needs the order of a query with a cursor"
+        data = snapshot.to_dict() or {}
+        missing = [
+            field
+            for field, _ in self._orders
+            if field != "__name__" and field not in data
+        ]
+        if missing:
+            raise ValueError(f"The cursor has no value for the fields {missing}.")
+        row = (snapshot.reference._path, data)
+        position = tuple(_order_value(row, field) for field, _ in self._orders)
+        return self._derive(cursor=position)
 
     def limit(self, count: int) -> Any:
         return self._derive(limit_count=count)
@@ -497,11 +545,12 @@ class _QueryState:
         return self._store.query(
             self._col_path,
             self._filters,
-            self._order,
+            self._orders,
             self._limit,
             self._projection,
             self._group,
             self._offset,
+            self._cursor,
         )
 
     def _nearest_rows(
@@ -612,11 +661,15 @@ class FakeBatch:
     def create(self, ref: Any, data: Dict[str, Any]) -> None:
         self._ops.append(("create", ref._path, data))
 
-    def update(self, ref: Any, data: Dict[str, Any]) -> None:
+    def update(self, ref: Any, data: Dict[str, Any], option: Any = None) -> None:
         self._ops.append(("update", ref._path, data))
+        self._require(ref, option)
 
     def delete(self, ref: Any, option: Any = None) -> None:
         self._ops.append(("delete", ref._path, None))
+        self._require(ref, option)
+
+    def _require(self, ref: Any, option: Any) -> None:
         if option is not None:
             self._unchanged_since[ref._path] = option.last_update_time
 

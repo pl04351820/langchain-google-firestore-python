@@ -70,8 +70,9 @@ Firestore cannot hold every JSON value as a map. It has no array directly
 inside an array, no empty map key, no map key of the form `__name__`, no
 integer beyond 64 bits, at most 20 levels of nesting, and at most 1,500 bytes
 of field path: the names from `value` down to a field, with one byte between
-them. A value with any of these is stored as a JSON string in `value_json`
-instead, and reads return the same value either way.
+them. Inside a list, the name `array` stands in the path where the name of
+the list would. A value with any of these is stored as a JSON string in
+`value_json` instead, and reads return the same value either way.
 
 An item must fit in one document, which is 1 MiB. A larger value is rejected
 by Firestore.
@@ -88,13 +89,13 @@ precision.
 | Method | Calls |
 |---|---|
 | `get` | One batch get. All the gets of a `batch` share it. |
-| `put` | One commit: the item's vector documents, if any, then the item document. All the puts of a `batch` share commits of up to 500 writes and about 8 MB, counted in UTF-8 bytes. A store with an index also runs one key-only query per item, for vectors left over from an earlier put. |
+| `put` | One commit: the item's vector documents, if any, the item document, and the deletion of the vectors left over from an earlier put. A store with an index runs one key-only query per item to find those. The puts of a `batch` share commits of up to 500 writes and about 8 MB of request; the writes of one item stay in one commit unless they are more than that. |
 | `delete` | Same as `put`: the item is deleted in the commit, and its vectors are found by the same key-only query. |
 | `search` without `filter` | One query on the ID range, with the offset and limit applied by Firestore. A store that omits expired items reads pages instead, as with a filter. |
 | `search` with `filter` | Queries on the ID range, 100 items per page. The filter is applied to the items read, until `limit` items pass it. |
 | `search` with `query` | One nearest-neighbour query on the vector collection, then one batch get for the items it points to. Repeated with more neighbours when the filter drops too many. |
 | `list_namespaces` | Key-range queries of 50 items that return only `namespace` and `expires_at`. After each page the scan jumps past the last namespace, so the cost follows the number of namespaces, not the number of items. A page that is not full ends the scan. |
-| `sweep_ttl` | Per collection, key-only queries on `expires_at` of up to 500 documents, each followed by one commit that deletes them. A delete only goes through if the document was not written since the query. |
+| `sweep_ttl` | Per collection, queries on `expires_at` of up to 500 documents that return only that field, each followed by one commit that deletes them. A delete only goes through if the document was not written since the query. Each query starts after the last document of the one before, so a sweep passes over the expired documents once. A store without an index sweeps the item collection only. |
 
 Within one `batch`, reads see the store as it was before the batch. Writes are
 applied after the reads, and the last write of an item wins.
@@ -140,6 +141,13 @@ An item document names the `version` of its vectors. A vector whose version
 differs, or whose item is gone, is ignored. This is how vectors written by an
 interrupted or concurrent `put` never surface. The next `put` or `delete` of
 the item removes them.
+
+A `put` writes the item document and its vectors in one commit, and deletes
+the vectors the item no longer has in the same commit. A search therefore
+finds the item by its old texts or by its new ones, whatever else is going
+on. The exception is an item whose writes do not fit in one commit, which is
+500 writes or about 8 MB of vectors: it takes several commits, and until the
+last one a search can miss the item by some of its texts.
 
 Limits that come from Firestore:
 
@@ -191,10 +199,12 @@ item and `expires_at` on its vectors. A `put` without a TTL clears them.
 
 - Reading an item with `get` or `search` pushes its expiry back by
   `ttl_minutes`. `refresh_ttl=False`, or `refresh_on_read: False` in the
-  configuration, turns that off. The refresh is one more commit per read. If
-  it finds an item or a vector deleted since the read, it looks up what is
-  left and refreshes that; any other failure of the refresh is raised by the
-  read.
+  configuration, turns that off. The refresh is one more commit per read, in
+  which an item is updated together with its vectors. An item that was
+  written since it was read is left alone: it has the expiry of its last
+  `put`. When the commit is rejected because an item was written or deleted,
+  or a vector deleted, the refresh looks up what is left and refreshes that;
+  any other failure of the refresh is raised by the read.
 - An expired item is still returned until it is deleted, unless the store is
   created with `ttl={"omit_expired": True}`.
 - Nothing deletes expired items by default. Either add a Firestore TTL policy

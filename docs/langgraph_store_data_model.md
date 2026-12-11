@@ -68,9 +68,10 @@ documents: they can be read in the console and queried by other programs.
 
 Firestore cannot hold every JSON value as a map. It has no array directly
 inside an array, no empty map key, no map key of the form `__name__`, no
-integer beyond 64 bits, and at most 20 levels of nesting. A value with any of
-these is stored as a JSON string in `value_json` instead, and reads return the
-same value either way.
+integer beyond 64 bits, at most 20 levels of nesting, and at most 1,500 bytes
+of field path: the names from `value` down to a field, with one byte between
+them. A value with any of these is stored as a JSON string in `value_json`
+instead, and reads return the same value either way.
 
 An item must fit in one document, which is 1 MiB. A larger value is rejected
 by Firestore.

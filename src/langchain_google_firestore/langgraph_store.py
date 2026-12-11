@@ -117,6 +117,10 @@ _NAME = "__name__"
 _DISTANCE_FIELD = "distance"
 _RESERVED_FIELD_NAME = re.compile(r"__.*__")
 _MAX_NATIVE_DEPTH = 18
+# Firestore limits the path of a field: the names from the top of the document
+# down to the field, with one byte between them. An element of a list counts
+# as an empty name.
+_MAX_FIELD_PATH_BYTES = 1500
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
 
 _RANGE_OPERATORS: Dict[str, Callable[[Any, Any], bool]] = {
@@ -220,11 +224,13 @@ def _id_range_query(
 # ---------------------------------------------------------------------------
 
 
-def _is_native(value: Any, depth: int = 0) -> bool:
+def _is_native(value: Any, depth: int = 0, path_bytes: int = len("value")) -> bool:
     """Whether Firestore can hold a JSON value as a field of its own types.
 
     Firestore has no array directly inside an array, no empty or `__x__` map
-    key, no integer beyond 64 bits, and at most 20 levels of nesting.
+    key, no integer beyond 64 bits, at most 20 levels of nesting, and no field
+    path over 1,500 bytes. `path_bytes` is the size of the path down to
+    `value`; an item's value is the field `value` of its document.
     """
     if value is None or isinstance(value, (bool, float, str)):
         return True
@@ -233,16 +239,21 @@ def _is_native(value: Any, depth: int = 0) -> bool:
     if depth >= _MAX_NATIVE_DEPTH:
         return False
     if isinstance(value, dict):
-        return all(
-            isinstance(key, str)
-            and bool(key)
-            and not _RESERVED_FIELD_NAME.fullmatch(key)
-            and _is_native(item, depth + 1)
-            for key, item in value.items()
-        )
+        for key, item in value.items():
+            if not isinstance(key, str) or not key:
+                return False
+            if _RESERVED_FIELD_NAME.fullmatch(key):
+                return False
+            key_path_bytes = path_bytes + 1 + len(key.encode("utf-8"))
+            if key_path_bytes > _MAX_FIELD_PATH_BYTES:
+                return False
+            if not _is_native(item, depth + 1, key_path_bytes):
+                return False
+        return True
     if isinstance(value, (list, tuple)):
         return all(
-            not isinstance(item, (list, tuple)) and _is_native(item, depth + 1)
+            not isinstance(item, (list, tuple))
+            and _is_native(item, depth + 1, path_bytes + 1)
             for item in value
         )
     return False

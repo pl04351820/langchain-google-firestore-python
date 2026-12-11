@@ -229,6 +229,11 @@ def _nested(levels: int) -> Any:
         {"__reserved__": 1},
         {"big": 2**70},
         {"deep": _nested(25)},
+        # A field path of 1,501 bytes: `value`, a separator and the names.
+        {"k" * 1495: 1},
+        {"\u9891" * 498 + "kk": 1},
+        {"a" * 700: {"b" * 794: 1}},
+        {"list": [{"k" * 1489: 1}]},
     ],
     ids=[
         "nested-arrays",
@@ -237,6 +242,10 @@ def _nested(levels: int) -> Any:
         "reserved-key",
         "big-int",
         "deep",
+        "long-name",
+        "long-name-in-bytes",
+        "long-path",
+        "long-path-through-a-list",
     ],
 )
 def test_a_value_firestore_cannot_hold_as_a_map_is_stored_as_json(
@@ -251,6 +260,20 @@ def test_a_value_firestore_cannot_hold_as_a_map_is_stored_as_json(
     item = api.get(("n",), "k")
     assert item is not None and item.value == value
     assert [found.value for found in api.search(("n",))] == [value]
+
+
+def test_a_field_path_of_1500_bytes_is_still_stored_as_a_map(
+    new_store: Callable[..., _Api],
+) -> None:
+    api = new_store()
+    value = {
+        "k" * 1494: 1,
+        "\u9891" * 498: 2,
+        "a" * 700: {"b" * 793: 3},
+        "list": [{"k" * 1488: 4}],
+    }
+    api.put(("n",), "k", value)
+    assert api.item_doc("$n!k")["value"] == value
 
 
 def test_other_values_are_stored_as_a_map(new_store: Callable[..., _Api]) -> None:

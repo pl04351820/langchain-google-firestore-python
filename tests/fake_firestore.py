@@ -89,10 +89,18 @@ def document_size(path: Path, data: Dict[str, Any]) -> int:
 
 
 _RESERVED_FIELD_NAME = re.compile(r"__.*__")
+# The path of a field is the names from the top of the document down to it,
+# with one byte between them; an element of an array counts as an empty name.
+# The Firestore emulator rejects a document with a longer path.
+MAX_FIELD_PATH_BYTES = 1500
 
 
-def _check_storable(value: Any, in_array: bool = False) -> None:
-    """Reject the values that Firestore and its Python client reject."""
+def _check_storable(value: Any, path_bytes: int = -1, in_array: bool = False) -> None:
+    """Reject the values that Firestore and its Python client reject.
+
+    `path_bytes` is the size of the field path down to `value`; the fields of
+    the document itself have no name above them.
+    """
     if isinstance(value, bool) or value is None:
         return
     if isinstance(value, int) and not -(2**63) <= value < 2**63:
@@ -103,12 +111,17 @@ def _check_storable(value: Any, in_array: bool = False) -> None:
                 raise ValueError("One or more components is not a string or is empty.")
             if _RESERVED_FIELD_NAME.fullmatch(key):
                 raise InvalidArgument(f"field name '{key}' is reserved.")
-            _check_storable(item)
+            key_path_bytes = path_bytes + 1 + len(key.encode("utf-8"))
+            if key_path_bytes > MAX_FIELD_PATH_BYTES:
+                raise InvalidArgument(
+                    "Property value contains an invalid nested entity."
+                )
+            _check_storable(item, key_path_bytes)
     elif isinstance(value, (list, tuple)):
         if in_array:
             raise InvalidArgument("Property value contains an invalid nested entity.")
         for item in value:
-            _check_storable(item, in_array=True)
+            _check_storable(item, path_bytes + 1, in_array=True)
 
 
 def _resolved(data: Dict[str, Any], now: datetime) -> Dict[str, Any]:

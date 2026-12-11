@@ -28,6 +28,7 @@ the data model guide describes, with 8 dimensions, on the collection
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import time
 from collections.abc import Iterator
@@ -133,6 +134,38 @@ def test_items_round_trip_with_awkward_names_and_values(collection: str) -> None
     assert second.updated_at > first.updated_at
     store.delete(("a",), "_b")
     assert store.get(("a",), "_b") is None
+
+
+def test_field_names_up_to_firestores_limit_are_stored_as_a_map(
+    collection: str,
+) -> None:
+    client = sync_client()
+    store = FirestoreStore(collection, client=client)
+    # The path of a field may take 1,500 bytes: `value`, a separator and the
+    # names below it. An element of a list counts as an empty name.
+    fits = {
+        "k" * 1494: 1,
+        "\u9891" * 498: 2,
+        "a" * 700: {"b" * 793: 3},
+        "list": [{"k" * 1488: 4}],
+    }
+    too_long: List[Dict[str, Any]] = [
+        {"k" * 1495: 1},
+        {"a" * 700: {"b" * 794: 3}},
+        {"list": [{"k" * 1489: 4}]},
+    ]
+    store.put(("n",), "fits", fits)
+    for i, value in enumerate(too_long):
+        store.put(("n",), f"long{i}", value)
+
+    items = client.collection(collection)
+    assert items.document("$n!fits").get().get("value") == fits
+    for i, value in enumerate(too_long):
+        stored = items.document(f"$n!long{i}").get().to_dict()
+        assert "value" not in stored
+        assert json.loads(stored["value_json"]) == value
+        item = store.get(("n",), f"long{i}")
+        assert item is not None and item.value == value
 
 
 def test_search_by_prefix_filter_and_page(collection: str) -> None:

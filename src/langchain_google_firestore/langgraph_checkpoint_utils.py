@@ -18,7 +18,17 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Sequence
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple, cast
+from typing import (
+    Any,
+    Dict,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    cast,
+)
 from urllib.parse import quote
 
 from google.api_core.exceptions import AlreadyExists
@@ -129,6 +139,39 @@ def _chunk_docs(
     return sha256, [(ref, {"data": piece}) for ref, piece in zip(refs, pieces)]
 
 
+def _refuse_oversized(ref: Any, document: Dict[str, Any], what: str) -> None:
+    """Reject a document that is too large even before it holds a value."""
+    size = _document_bytes(ref, document)
+    if size > _MAX_INLINE_BYTES:
+        raise ValueError(
+            f"{what} take {size} bytes, which do not fit in a Firestore "
+            f"document (limit {_MAX_INLINE_BYTES})."
+        )
+
+
+def _inline_or_chunks(
+    cp_ref: Any,
+    ref: Any,
+    owner: str,
+    document: Dict[str, Any],
+    field: str,
+    value: bytes,
+) -> Tuple[Dict[str, Any], List[Tuple[Any, Dict[str, Any]]]]:
+    """Put a serialized value in its document, or in chunks when it is too large.
+
+    Returns the document, with `field` or with the count and hash of its
+    chunks, and the (reference, document) pairs of the chunks. An empty value
+    stays in its document whatever the size of the rest: it has no bytes to
+    put in a chunk.
+    """
+    inline = {**document, field: value}
+    if not value or _document_bytes(ref, inline) <= _MAX_INLINE_BYTES:
+        return inline, []
+    sha256, chunk_docs = _chunk_docs(cp_ref, owner, value)
+    chunked = {**document, "chunk_count": len(chunk_docs), "chunk_sha256": sha256}
+    return chunked, chunk_docs
+
+
 def _stored_chunk_refs(cp_ref: Any, owner: str, data: Dict[str, Any]) -> List[Any]:
     """References of the chunks that a checkpoint or write document names.
 
@@ -171,6 +214,49 @@ def _document_bytes(ref: Any, data: Optional[Dict[str, Any]]) -> int:
     return size
 
 
+def _length_prefixed(size: int) -> int:
+    """Bytes of a protobuf field of `size` bytes: a tag, the length, the field."""
+    return 1 + max(1, (size.bit_length() + 6) // 7) + size
+
+
+def _value_request_bytes(value: Any) -> int:
+    """Upper bound of the bytes a field value takes in a request."""
+    if isinstance(value, (bytes, str)):
+        encoded = value if isinstance(value, bytes) else value.encode("utf-8")
+        return 1 + _length_prefixed(len(encoded))
+    if isinstance(value, dict):
+        fields = sum(
+            _length_prefixed(
+                _length_prefixed(len(name.encode("utf-8")))
+                + _length_prefixed(_value_request_bytes(item))
+            )
+            for name, item in value.items()
+        )
+        return _length_prefixed(fields)
+    if isinstance(value, Sequence):
+        items = sum(_length_prefixed(_value_request_bytes(item)) for item in value)
+        # 64 more for a vector, which is sent as a list inside a map.
+        return 64 + _length_prefixed(items)
+    if isinstance(value, float):
+        return 9
+    if isinstance(value, int):
+        return 11
+    # None, a time, or a server timestamp.
+    return 20
+
+
+def _request_bytes(ref: Any, data: Optional[Dict[str, Any]]) -> int:
+    """Upper bound of the bytes one write adds to a commit request.
+
+    Firestore limits a request by its size on the wire. That is more than the
+    size of its documents as `_document_bytes` counts them: every value, list
+    element and map entry is framed by a few bytes, and a document name starts
+    with the name of its database. The 256 bytes cover that name and the
+    framing of the write itself.
+    """
+    return len(ref.path.encode("utf-8")) + 256 + _value_request_bytes(data or {})
+
+
 def _apply_ops(batch: Any, ops: Sequence[_Op]) -> None:
     for kind, ref, data in ops:
         if kind == "delete":
@@ -183,20 +269,36 @@ def _apply_ops(batch: Any, ops: Sequence[_Op]) -> None:
             batch.set(ref, data)
 
 
-def _pending_write_ops(entries: Sequence[_WriteEntry], stored: Set[str]) -> List[_Op]:
+def _pending_write_ops(
+    entries: Sequence[_WriteEntry], stored: Set[str]
+) -> Tuple[List[_Op], List[_Op]]:
     """Build the writes that store pending writes, except those in `stored`.
+
+    Returns the writes of the regular pending writes and those of the writes
+    to the special channels, which are to be sent in that order.
 
     A regular write is created, so its commit is rejected when another writer
     stored it first. Its chunks are set: they are named after the value, so a
-    chunk that is already there holds the same bytes.
+    chunk that is already there holds the same bytes. A write to a special
+    channel is set, and replaces what is there. Sent after every create, it is
+    in no commit that comes before a rejected one: sending everything again
+    after a rejection never replaces it a second time.
     """
-    ops: List[_Op] = []
+    regular: List[_Op] = []
+    special: List[_Op] = []
     for write_once, write_ref, document, chunk_docs in entries:
         if write_once and write_ref.id in stored:
             continue
+        ops = regular if write_once else special
         ops.extend(("set", chunk_ref, chunk) for chunk_ref, chunk in chunk_docs)
         ops.append(("create" if write_once else "set", write_ref, document))
-    return ops
+    return regular, special
+
+
+def _copy_of(part: Any, target_cp: Any, name: str) -> _Op:
+    """The write that copies a chunk or a pending write to another checkpoint."""
+    target = target_cp.collection(name).document(part.id)
+    return ("set", target, dict(part.to_dict() or {}))
 
 
 def _write_once_refs(entries: Sequence[_WriteEntry]) -> Tuple[List[Any], bool]:
@@ -224,60 +326,85 @@ def _keys_only(collection: Any) -> Any:
     return collection.select([_DOCUMENT_ID_FIELD])
 
 
-class _BatchWriter:
-    """Commits buffered writes in order, in batches that fit the API limits."""
+class _WriteBuffer:
+    """Writes that wait for a commit, in batches that fit the API limits."""
 
     def __init__(self, client: Any) -> None:
         self._client = client
         self._ops: List[_Op] = []
         self._bytes = 0
+        # How many writes have been committed.
+        self.committed = 0
+
+    def _has_room(self, count: int, size: int) -> bool:
+        return (
+            len(self._ops) + count <= WRITE_BATCH_SIZE
+            and self._bytes + size <= _MAX_BATCH_BYTES
+        )
+
+    def _place(self, ops: Sequence[_Op]) -> Iterator[None]:
+        """Queue writes, yielding whenever those that wait must be committed first.
+
+        The writes of `ops` share a commit when they fit in one. More than
+        fit in one are split where a commit is full.
+        """
+        sizes = [_request_bytes(ref, data) for _, ref, data in ops]
+        if self._ops and not self._has_room(len(ops), sum(sizes)):
+            yield
+        for op, size in zip(ops, sizes):
+            if self._ops and not self._has_room(1, size):
+                yield
+            self._ops.append(op)
+            self._bytes += size
+
+    def _take(self) -> Tuple[Any, int]:
+        """Move the writes that wait into a batch; returns it and their number."""
+        batch = self._client.batch()
+        _apply_ops(batch, self._ops)
+        count = len(self._ops)
+        self._ops = []
+        self._bytes = 0
+        return batch, count
+
+
+class _BatchWriter(_WriteBuffer):
+    """Commits buffered writes in order, in batches that fit the API limits."""
 
     def add(self, kind: str, ref: Any, data: Optional[Dict[str, Any]] = None) -> None:
-        size = _document_bytes(ref, data)
-        if self._ops and (
-            len(self._ops) >= WRITE_BATCH_SIZE or self._bytes + size > _MAX_BATCH_BYTES
-        ):
+        self.add_group([(kind, ref, data)])
+
+    def add_group(self, ops: Sequence[_Op]) -> None:
+        """Queue writes that belong in one commit; see `_WriteBuffer._place`."""
+        for _ in self._place(ops):
             self.flush()
-        self._ops.append((kind, ref, data))
-        self._bytes += size
 
     def flush(self) -> None:
         if not self._ops:
             return
-        batch = self._client.batch()
-        _apply_ops(batch, self._ops)
-        self._ops = []
-        self._bytes = 0
+        batch, count = self._take()
         batch.commit()
+        self.committed += count
 
 
-class _AsyncBatchWriter:
+class _AsyncBatchWriter(_WriteBuffer):
     """Async counterpart of `_BatchWriter`."""
-
-    def __init__(self, client: Any) -> None:
-        self._client = client
-        self._ops: List[_Op] = []
-        self._bytes = 0
 
     async def add(
         self, kind: str, ref: Any, data: Optional[Dict[str, Any]] = None
     ) -> None:
-        size = _document_bytes(ref, data)
-        if self._ops and (
-            len(self._ops) >= WRITE_BATCH_SIZE or self._bytes + size > _MAX_BATCH_BYTES
-        ):
+        await self.add_group([(kind, ref, data)])
+
+    async def add_group(self, ops: Sequence[_Op]) -> None:
+        """Queue writes that belong in one commit; see `_WriteBuffer._place`."""
+        for _ in self._place(ops):
             await self.flush()
-        self._ops.append((kind, ref, data))
-        self._bytes += size
 
     async def flush(self) -> None:
         if not self._ops:
             return
-        batch = self._client.batch()
-        _apply_ops(batch, self._ops)
-        self._ops = []
-        self._bytes = 0
+        batch, count = self._take()
         await batch.commit()
+        self.committed += count
 
 
 def _matches_metadata_filter(
@@ -317,18 +444,14 @@ def _accepted(
     return matches
 
 
-def _full_matches(matches: Sequence[_Match], found: Sequence[Any]) -> List[_Match]:
-    """Pair matches of a metadata-only scan with their full snapshots.
+def _existing_in_order(refs: Sequence[Any], found: Sequence[Any]) -> List[Any]:
+    """The snapshots of a batch get that exist, in the order of `refs`.
 
-    `found` is the batch get of the matches. It comes back in no particular
-    order, and a checkpoint deleted since the scan comes back as missing.
+    A batch get comes back in no particular order, and a document deleted
+    since it was listed comes back as missing.
     """
-    full = {snapshot.reference.path: snapshot for snapshot in found if snapshot.exists}
-    return [
-        (full[snapshot.reference.path], metadata)
-        for snapshot, metadata in matches
-        if snapshot.reference.path in full
-    ]
+    existing = {snap.reference.path: snap for snap in found if snap.exists}
+    return [existing[ref.path] for ref in refs if ref.path in existing]
 
 
 def _list_bounds(
@@ -465,7 +588,9 @@ class _RunDeletion:
     def __init__(self, serde: SerializerProtocol, doomed: Dict[str, Any]) -> None:
         self._serde = serde
         self._doomed = doomed
-        self.doomed: List[Any] = list(doomed.values())
+        # Newest first, so that a deletion that is cut short leaves no
+        # checkpoint of these runs with a deleted parent.
+        self.doomed: List[Any] = [doomed[key] for key in sorted(doomed, reverse=True)]
         self.orphaned: List[Any] = []
         self.blocked_thread: Optional[str] = None
 
@@ -522,11 +647,13 @@ def _head(
 
 def _prune_thread_ids(thread_ids: Sequence[str], strategy: str) -> List[str]:
     """Check the arguments of `prune` and return the thread IDs as strings."""
-    if isinstance(thread_ids, str):
-        raise TypeError("thread_ids must be a sequence of thread IDs, not a str")
+    if isinstance(thread_ids, (str, bytes)):
+        kind = type(thread_ids).__name__
+        raise TypeError(f"thread_ids must be a sequence of thread IDs, not a {kind}")
     if strategy not in PRUNE_STRATEGIES:
         raise ValueError(f"Unknown prune strategy: {strategy!r}")
-    return [str(thread_id) for thread_id in thread_ids]
+    # A thread that is named twice is pruned once.
+    return list(dict.fromkeys(str(thread_id) for thread_id in thread_ids))
 
 
 def _refuse_delta_threads(threads: Sequence[Tuple[str, Sequence[_Head]]]) -> None:
@@ -552,31 +679,32 @@ def _older_checkpoints_query(head: _Head) -> Any:
     return head.checkpoints.where(filter=older).select(_ID_FIELDS)
 
 
-def _checkpoint_ids(snapshots: Sequence[Any]) -> Set[str]:
-    return {(snapshot.to_dict() or {})["checkpoint_id"] for snapshot in snapshots}
-
-
-def _finished_subgraph_calls(
-    heads: Sequence[_Head], pruned_root_ids: Set[str]
-) -> Set[str]:
-    """Namespaces of the subgraph calls that go away with a root checkpoint.
+def _finished_subgraph_calls(heads: Sequence[_Head]) -> Set[str]:
+    """Namespaces of the subgraph calls that the root graph has moved past.
 
     Each call of a subgraph has a namespace of its own, named after the task
     that made the call (`node:task_id`), and records the root graph checkpoint
-    it started from. A subgraph compiled with `checkpointer=True` has no task
-    ID in its namespace: its state outlives a call, so it is not one of these.
+    it started from. The call is over once the root graph has a later
+    checkpoint than that one, whether or not that one is still stored. A
+    subgraph compiled with `checkpointer=True` has no task ID in its
+    namespace: its state outlives a call, so it is not one of these.
     """
+    root_ids = [head.checkpoint_id for head in heads if head.checkpoint_ns == ""]
     return {
         head.checkpoint_ns
         for head in heads
-        if ":" in head.checkpoint_ns and head.root_checkpoint_id in pruned_root_ids
+        if ":" in head.checkpoint_ns
+        and root_ids
+        and head.root_checkpoint_id is not None
+        and head.root_checkpoint_id < root_ids[0]
     }
 
 
 def _run_id_list(run_ids: Sequence[str]) -> List[str]:
     """Check the argument of `delete_for_runs` and return distinct run IDs."""
-    if isinstance(run_ids, str):
-        raise TypeError("run_ids must be a sequence of run IDs, not a str")
+    if isinstance(run_ids, (str, bytes)):
+        kind = type(run_ids).__name__
+        raise TypeError(f"run_ids must be a sequence of run IDs, not a {kind}")
     return sorted({str(run_id) for run_id in run_ids})
 
 
@@ -596,12 +724,16 @@ def _add_run_checkpoint(
     """Record a checkpoint found by run ID under the path of its namespace.
 
     A collection group query reads every collection with the checkpoint
-    collection's name in the database, so a checkpoint that another saver keeps
-    under a different top-level collection is left out.
+    collection's name in the database. Left out is what is not where this
+    saver keeps its checkpoints: under another collection, or elsewhere below
+    this one.
     """
     segments = snapshot.reference.path.split("/")
     # {collection}/{thread}/langgraph_namespaces/{ns}/langgraph_checkpoints/{id}
-    if segments[:-5] != collection_name.split("/"):
+    if (
+        segments[:-5] != collection_name.split("/")
+        or segments[-4] != NAMESPACES_COLLECTION
+    ):
         return
     checkpoint_id = (snapshot.to_dict() or {})["checkpoint_id"]
     found.setdefault("/".join(segments[:-1]), {})[checkpoint_id] = snapshot.reference

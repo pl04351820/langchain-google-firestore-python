@@ -180,6 +180,18 @@ def test_put_writes_keeps_the_first_value(collection: str) -> None:
     assert writes == {"a": 1, "b": 2, "c": 7, ERROR: "second"}
 
 
+def test_a_bytearray_and_empty_values_round_trip(collection: str) -> None:
+    saver = FirestoreCheckpointSaver(collection=collection, client=sync_client())
+    stored = saver.put(_config(uuid.uuid4().hex), _checkpoint("cp-1"), _metadata(), {})
+    writes = [("raw", bytearray(b"abc")), ("empty", b""), ("nothing", None)]
+
+    saver.put_writes(stored, writes, "task-1")
+
+    loaded = saver.get_tuple(stored)
+    assert loaded is not None
+    assert loaded.pending_writes == [("task-1", *write) for write in writes]
+
+
 def test_concurrent_writers_of_a_large_value_keep_one_whole_value(
     collection: str,
 ) -> None:

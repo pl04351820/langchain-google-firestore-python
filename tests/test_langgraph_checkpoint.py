@@ -58,12 +58,14 @@ from langchain_google_firestore.common import (
     client_with_user_agent,
 )
 from langchain_google_firestore.langgraph_checkpoint import (
+    DEFAULT_COLLECTION,
+    USER_AGENT,
+)
+from langchain_google_firestore.langgraph_checkpoint_utils import (
     CHECKPOINTS_COLLECTION,
     CHUNKS_COLLECTION,
-    DEFAULT_COLLECTION,
     LIST_PAGE_SIZE,
     NAMESPACES_COLLECTION,
-    USER_AGENT,
     WRITE_BATCH_SIZE,
     WRITES_COLLECTION,
     _encode_doc_id,
@@ -882,7 +884,9 @@ def test_prune_refuses_threads_that_use_a_delta_channel(api: _Api) -> None:
 def test_prune_with_a_langgraph_that_has_no_delta_channel(api: _Api) -> None:
     # langgraph-checkpoint releases before DeltaChannel have no snapshot type.
     _put_chain(api, "t1", 3)
-    with patch("langchain_google_firestore.langgraph_checkpoint._DeltaSnapshot", None):
+    with patch(
+        "langchain_google_firestore.langgraph_checkpoint_utils._DeltaSnapshot", None
+    ):
         api.prune(["t1"])
     assert _ids(api.list(_config("t1"))) == ["cp-0002"]
 

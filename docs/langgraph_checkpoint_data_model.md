@@ -98,7 +98,7 @@ nothing is ever decoded from a document ID. `thread_id` is converted with
 | Method | Calls |
 |---|---|
 | `put` | One commit: the chunk documents, if any, then the checkpoint document. More commits only when the payload is over about 8 MB. |
-| `put_writes` | One commit. Regular writes use `create`, so a write that already exists is kept. If the commit is rejected because a write exists, one batch get finds which ones, and one more commit stores the rest. Writes to the special channels are replaced. |
+| `put_writes` | One commit. Regular writes use `create`, so a write that already exists is kept. If the commit is rejected because a write exists, one batch get finds which ones, and one more commit creates the rest; this repeats if another writer stores one of them in between. A regular write over about 900 KB costs that batch get up front, before its chunks are sent. Writes to the special channels are replaced. |
 | `get_tuple` with a checkpoint ID | One document get and one query on `langgraph_writes`. One batch get more for each of the checkpoint and its writes when they are chunked. |
 | `get_tuple` without an ID | Same, with a query (`checkpoint_id` descending, limit 1) instead of the get. |
 | `list` | Queries ordered by `checkpoint_id` descending, 20 checkpoints per page, plus one `langgraph_writes` query per checkpoint returned. `before` and `limit` are applied by the query. |

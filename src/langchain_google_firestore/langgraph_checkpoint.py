@@ -33,7 +33,7 @@ from typing import (
 )
 from urllib.parse import quote
 
-from google.api_core.exceptions import AlreadyExists, ResourceExhausted
+from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore  # type: ignore
 from google.cloud.firestore_v1.base_query import FieldFilter  # type: ignore
 from langchain_core.runnables import RunnableConfig
@@ -91,12 +91,14 @@ _DELTA_COUNTERS_KEY = "counters_since_delta_snapshot"
 # predate DeltaChannel do not have it.
 _DeltaSnapshot: Any = getattr(serde_types, "_DeltaSnapshot", None)
 
-# The errors that mean a `create` found its document already stored. Firestore
-# answers ALREADY_EXISTS. Against a real database the call has also been seen
-# to end as RESOURCE_EXHAUSTED while its status details still said
-# ALREADY_EXISTS; google-api-core then raises ValueError, because the two
-# codes disagree.
-_CREATE_REJECTED = (AlreadyExists, ResourceExhausted, ValueError)
+# How a commit fails when one of its `create` writes finds its document already
+# stored. Firestore answers ALREADY_EXISTS. Against a real database the gRPC
+# call has also been seen to end as RESOURCE_EXHAUSTED while its status details
+# still said ALREADY_EXISTS; google-api-core raises ValueError for that
+# mismatch. A ValueError can have other causes, so `put_writes` does not take
+# it at its word: it reads which of its documents exist, and raises the error
+# again unless one of them has appeared.
+_CREATE_REJECTED = (AlreadyExists, ValueError)
 
 # (kind, document reference, document data); kind is "set", "create", "update"
 # or "delete".
@@ -168,6 +170,29 @@ def _apply_ops(batch: Any, ops: Sequence[_Op]) -> None:
             batch.update(ref, data)
         else:
             batch.set(ref, data)
+
+
+def _pending_write_ops(entries: Sequence[_WriteEntry], stored: Set[str]) -> List[_Op]:
+    """Build the writes that store pending writes, except those in `stored`.
+
+    A regular write is created, so its commit is rejected when another writer
+    stored it first. Chunks are overwritten: a write that never completed may
+    have left some behind.
+    """
+    ops: List[_Op] = []
+    for write_once, write_ref, document, chunk_docs in entries:
+        if write_once and write_ref.id in stored:
+            continue
+        ops.extend(("set", chunk_ref, chunk) for chunk_ref, chunk in chunk_docs)
+        ops.append(("create" if write_once else "set", write_ref, document))
+    return ops
+
+
+def _write_once_refs(entries: Sequence[_WriteEntry]) -> Tuple[List[Any], bool]:
+    """References of the regular writes, and whether any of them has chunks."""
+    refs = [write_ref for write_once, write_ref, _, _ in entries if write_once]
+    chunked = any(write_once and chunk_docs for write_once, _, _, chunk_docs in entries)
+    return refs, chunked
 
 
 def _keys_only(collection: Any) -> Any:
@@ -812,6 +837,12 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
             if snap.exists
         }
 
+    def _stored_ids_sync(self, refs: Sequence[Any]) -> Set[str]:
+        """IDs of the documents among `refs` that exist."""
+        if not refs:
+            return set()
+        return {snap.id for snap in self.client.get_all(refs) if snap.exists}
+
     def _payload_sync(self, snapshot: Any) -> bytes:
         """Read the serialized checkpoint that a checkpoint document describes."""
         data = snapshot.to_dict() or {}
@@ -971,36 +1002,30 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     ) -> None:
         """Store a task's pending writes.
 
-        A regular write is stored once: storing it again keeps the first value.
-        Writes to the special channels (errors, interrupts, ...) are replaced.
+        A regular write is stored once: storing it again keeps the first value,
+        also when two callers store it at the same time. Writes to the special
+        channels (errors, interrupts, ...) are replaced.
         """
         if not writes:
             return
         entries = self._write_entries(self.client, config, writes, task_id, task_path)
-
-        writer = _BatchWriter(self.client)
-        try:
-            for write_once, write_ref, document, chunk_docs in entries:
-                kind = "create" if write_once else "set"
-                for chunk_ref, chunk in chunk_docs:
-                    writer.add(kind, chunk_ref, chunk)
-                writer.add(kind, write_ref, document)
-            writer.flush()
-            return
-        except _CREATE_REJECTED:
-            pass
-
-        # Some of these writes were stored before. Keep those and store the rest.
-        once_refs = [ref for write_once, ref, _, _ in entries if write_once]
-        stored = {snap.id for snap in self.client.get_all(once_refs) if snap.exists}
-        writer = _BatchWriter(self.client)
-        for write_once, write_ref, document, chunk_docs in entries:
-            if write_once and write_ref.id in stored:
-                continue
-            for chunk_ref, chunk in chunk_docs:
-                writer.add("set", chunk_ref, chunk)
-            writer.add("set", write_ref, document)
-        writer.flush()
+        once_refs, chunked = _write_once_refs(entries)
+        # Chunks are stored before their write document and would overwrite
+        # those of a value that is already stored, so look that up first.
+        stored = self._stored_ids_sync(once_refs) if chunked else set()
+        while True:
+            writer = _BatchWriter(self.client)
+            try:
+                for kind, ref, data in _pending_write_ops(entries, stored):
+                    writer.add(kind, ref, data)
+                writer.flush()
+                return
+            except _CREATE_REJECTED:
+                # Keep the writes that were stored before and store the rest.
+                found = self._stored_ids_sync(once_refs)
+                if found <= stored:
+                    raise
+                stored |= found
 
     def _delete_checkpoint_sync(self, writer: _BatchWriter, cp_ref: Any) -> None:
         """Queue the deletion of a checkpoint's parts, then of its document."""
@@ -1217,6 +1242,14 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                 chunk_data[snap.id] = (snap.to_dict() or {})["data"]
         return chunk_data
 
+    async def _stored_ids_async(self, refs: Sequence[Any]) -> Set[str]:
+        """IDs of the documents among `refs` that exist."""
+        if not refs:
+            return set()
+        return {
+            snap.id async for snap in self.async_client.get_all(refs) if snap.exists
+        }
+
     async def _payload_async(self, snapshot: Any) -> bytes:
         """Read the serialized checkpoint that a checkpoint document describes."""
         data = snapshot.to_dict() or {}
@@ -1410,32 +1443,20 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         entries = self._write_entries(
             self.async_client, config, writes, task_id, task_path
         )
-
-        writer = _AsyncBatchWriter(self.async_client)
-        try:
-            for write_once, write_ref, document, chunk_docs in entries:
-                kind = "create" if write_once else "set"
-                for chunk_ref, chunk in chunk_docs:
-                    await writer.add(kind, chunk_ref, chunk)
-                await writer.add(kind, write_ref, document)
-            await writer.flush()
-            return
-        except _CREATE_REJECTED:
-            pass
-
-        once_refs = [ref for write_once, ref, _, _ in entries if write_once]
-        stored = set()
-        async for snap in self.async_client.get_all(once_refs):
-            if snap.exists:
-                stored.add(snap.id)
-        writer = _AsyncBatchWriter(self.async_client)
-        for write_once, write_ref, document, chunk_docs in entries:
-            if write_once and write_ref.id in stored:
-                continue
-            for chunk_ref, chunk in chunk_docs:
-                await writer.add("set", chunk_ref, chunk)
-            await writer.add("set", write_ref, document)
-        await writer.flush()
+        once_refs, chunked = _write_once_refs(entries)
+        stored = await self._stored_ids_async(once_refs) if chunked else set()
+        while True:
+            writer = _AsyncBatchWriter(self.async_client)
+            try:
+                for kind, ref, data in _pending_write_ops(entries, stored):
+                    await writer.add(kind, ref, data)
+                await writer.flush()
+                return
+            except _CREATE_REJECTED:
+                found = await self._stored_ids_async(once_refs)
+                if found <= stored:
+                    raise
+                stored |= found
 
     async def _delete_checkpoint_async(
         self, writer: _AsyncBatchWriter, cp_ref: Any

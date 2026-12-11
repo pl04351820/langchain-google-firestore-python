@@ -459,9 +459,8 @@ def test_put_writes_keeps_the_first_value(api: _Api) -> None:
     assert writes == {"a": 1, "b": 2, "c": 7, ERROR: "second"}
 
 
-@pytest.mark.parametrize("shape", ["status_mismatch", "resource_exhausted"])
-def test_put_writes_keeps_the_first_value_however_the_rejection_surfaces(
-    api: _Api, shape: str
+def test_put_writes_keeps_the_first_value_when_the_rejection_is_misreported(
+    api: _Api,
 ) -> None:
     big = b"a" * (3 * MAX_DOCUMENT_BYTES // 2)
     stored = api.put(_config(), _checkpoint("cp-1"))
@@ -469,7 +468,7 @@ def test_put_writes_keeps_the_first_value_however_the_rejection_surfaces(
 
     # A real database does not always report a rejected create as
     # AlreadyExists.
-    api.store.precondition_error_shape = shape
+    api.store.precondition_error_shape = "status_mismatch"
     api.put_writes(stored, [("a", 9), ("blob", b"other"), ("c", 7)], "task-1")
     api.put_writes(stored, [("a", 9), ("blob", b"other"), ("c", 8)], "task-1")
 
@@ -480,13 +479,67 @@ def test_put_writes_keeps_the_first_value_however_the_rejection_surfaces(
     ]
 
 
+@pytest.mark.parametrize(
+    "error", [ResourceExhausted("Quota exceeded."), ValueError("not about a create")]
+)
+def test_put_writes_raises_an_error_that_is_not_a_rejected_create(
+    api: _Api, error: Exception
+) -> None:
+    stored = api.put(_config(), _checkpoint("cp-1"))
+    api.put_writes(stored, [("a", 1)], "task-1")
+    before = copy.deepcopy(api.store.docs)
+    api.store.commit_failure = error
+
+    api.store.reset_counters()
+    api.store.fail_commit_at = 1
+    with pytest.raises(type(error)) as raised:
+        api.put_writes(stored, [("b", 2)], "task-2")
+    assert raised.value is error
+    # The write is not sent a second time.
+    assert api.store.commits == 1
+
+    # Writes to the special channels are never created, so nothing is looked
+    # up either.
+    api.store.reset_counters()
+    api.store.fail_commit_at = 1
+    with pytest.raises(type(error)):
+        api.put_writes(stored, [(ERROR, "boom")], "task-2")
+    assert api.store.rpcs == 1
+    assert api.store.docs == before
+
+
+def test_put_writes_keeps_a_write_that_another_writer_stores_meanwhile(
+    api: _Api,
+) -> None:
+    stored = api.put(_config(), _checkpoint("cp-1"))
+    api.put_writes(stored, [("a", 1)], "task-1")
+    racing = FirestoreCheckpointSaver(
+        client=FakeClient(api.store)  # type: ignore[arg-type]
+    )
+
+    def store_c() -> None:
+        racing.put_writes(stored, [("a", 5), ("c", "theirs")], "task-1")
+
+    # Runs right after put_writes has read that only "a" is stored.
+    api.store.after_get_all_hook = store_c
+    api.put_writes(stored, [("a", 9), ("c", "ours")], "task-1")
+
+    assert api.must_get(stored).pending_writes == [
+        ("task-1", "a", 1),
+        ("task-1", "c", "theirs"),
+    ]
+
+
 def test_put_writes_retry_with_large_values(api: _Api) -> None:
     first = b"a" * (3 * MAX_DOCUMENT_BYTES // 2)
     second = b"b" * (5 * MAX_DOCUMENT_BYTES // 2)
     stored = api.put(_config(), _checkpoint("cp-1"))
 
     api.put_writes(stored, [("blob", first)], "task-1")
+    api.store.reset_counters()
     api.put_writes(stored, [("blob", second)], "task-1")
+    # The stored write is found before any chunk of the second value is sent.
+    assert (api.store.rpcs, api.store.commits) == (1, 0)
     assert api.must_get(stored).pending_writes == [("task-1", "blob", first)]
 
     # Chunks left behind by a write that never completed do not block a retry.

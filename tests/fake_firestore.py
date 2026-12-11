@@ -81,11 +81,14 @@ class FakeFirestore:
         self.docs: Dict[Path, Dict[str, Any]] = {}
         self.commit_log: List[List[Path]] = []
         self.fail_commit_at: Optional[int] = None
+        # What the commit numbered `fail_commit_at` raises.
+        self.commit_failure: Exception = RuntimeError("injected commit failure")
         # How a failed precondition reaches the caller: None for Firestore's
-        # own error, or "status_mismatch" or "resource_exhausted" for the
-        # other ways it can surface; see `_precondition_error`.
+        # own error, or "status_mismatch" for the other way it has been seen to
+        # surface; see `_precondition_error`.
         self.precondition_error_shape: Optional[str] = None
         self.after_query_hook: Optional[Callable[[], None]] = None
+        self.after_get_all_hook: Optional[Callable[[], None]] = None
         # (collection ID, filtered fields) of every collection group query.
         self.group_queries: List[Tuple[str, Tuple[str, ...]]] = []
         self.reset_counters()
@@ -104,6 +107,15 @@ class FakeFirestore:
         self.reads[path[-2]] += 1
         data = self.docs.get(path)
         return copy.deepcopy(data) if data is not None else None
+
+    def get_all(self, paths: Sequence[Path]) -> List[Optional[Dict[str, Any]]]:
+        """Read several documents in one round trip."""
+        self.rpcs += 1
+        found = [self.get(path) for path in paths]
+        hook, self.after_get_all_hook = self.after_get_all_hook, None
+        if hook is not None:
+            hook()
+        return found
 
     def list_ids(self, col_path: Path) -> List[str]:
         """IDs under a collection, including documents that only have children."""
@@ -198,15 +210,13 @@ class FakeFirestore:
                 f"Code in Status proto (StatusCode.{code}) doesn't match status "
                 "code (StatusCode.RESOURCE_EXHAUSTED)"
             )
-        if self.precondition_error_shape == "resource_exhausted":
-            return ResourceExhausted(str(error))
         return error
 
     def commit(self, ops: Sequence[_BatchOp]) -> None:
         self.rpcs += 1
         self.commits += 1
         if self.fail_commit_at is not None and self.commits == self.fail_commit_at:
-            raise RuntimeError("injected commit failure")
+            raise self.commit_failure
 
         request_bytes = 0
         created: set = set()
@@ -419,9 +429,11 @@ class FakeClient:
         return FakeBatch(self.store)
 
     def get_all(self, refs: Iterable[FakeDocumentRef]) -> Iterator[FakeSnapshot]:
-        self.store.rpcs += 1
-        for ref in refs:
-            yield FakeSnapshot(ref, self.store.get(ref._path))
+        # Firestore returns the documents of a batch get in no particular order.
+        refs = list(refs)[::-1]
+        found = self.store.get_all([ref._path for ref in refs])
+        for ref, data in zip(refs, found):
+            yield FakeSnapshot(ref, data)
 
 
 # -- asynchronous facade ---------------------------------------------------
@@ -488,6 +500,7 @@ class FakeAsyncClient:
     async def get_all(
         self, refs: Iterable[FakeAsyncDocumentRef]
     ) -> AsyncIterator[FakeSnapshot]:
-        self.store.rpcs += 1
-        for ref in refs:
-            yield FakeSnapshot(ref, self.store.get(ref._path))
+        refs = list(refs)[::-1]
+        found = self.store.get_all([ref._path for ref in refs])
+        for ref, data in zip(refs, found):
+            yield FakeSnapshot(ref, data)

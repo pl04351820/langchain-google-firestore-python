@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from google.api_core.exceptions import (
     AlreadyExists,
+    FailedPrecondition,
     InvalidArgument,
     NotFound,
     ResourceExhausted,
@@ -50,6 +51,10 @@ MAX_LIST_RESPONSE_BYTES = 4 * 1_048_576
 MAX_NEAREST_NEIGHBORS = 1000
 
 Path = Tuple[str, ...]
+# (create time, update time) of a document; both None when it does not exist.
+_Times = Tuple[Optional[datetime], Optional[datetime]]
+# (path, fields, times) of a document as a read found it.
+_Row = Tuple[Path, Dict[str, Any], _Times]
 # (kind, path, data); kind is "set", "create", "update" or "delete".
 _BatchOp = Tuple[str, Path, Optional[Dict[str, Any]]]
 # Firestore accepts at most this many values in one `in` filter.
@@ -128,16 +133,15 @@ class FakeFirestore:
 
     def __init__(self) -> None:
         self.docs: Dict[Path, Dict[str, Any]] = {}
-        # (create time, update time) of every document.
-        self.times: Dict[Path, Tuple[datetime, datetime]] = {}
+        self.times: Dict[Path, _Times] = {}
         self._clock = datetime.now(timezone.utc)
         self.commit_log: List[List[Path]] = []
         self.fail_commit_at: Optional[int] = None
         # What the commit numbered `fail_commit_at` raises.
         self.commit_failure: Exception = RuntimeError("injected commit failure")
         # How a failed precondition reaches the caller: None for Firestore's
-        # own error, or "status_mismatch" or "resource_exhausted" for the
-        # other ways it can surface; see `_precondition_error`.
+        # own error, or "status_mismatch" for the other way it has been seen to
+        # surface; see `_precondition_error`.
         self.precondition_error_shape: Optional[str] = None
         self.after_query_hook: Optional[Callable[[], None]] = None
         self.after_get_all_hook: Optional[Callable[[], None]] = None
@@ -178,10 +182,15 @@ class FakeFirestore:
         data = self.docs.get(path)
         return copy.deepcopy(data) if data is not None else None
 
-    def get_all(self, paths: Sequence[Path]) -> List[Optional[Dict[str, Any]]]:
-        """Read several documents in one round trip."""
+    def times_of(self, path: Path) -> _Times:
+        return self.times.get(path, (None, None))
+
+    def get_all(
+        self, paths: Sequence[Path]
+    ) -> List[Tuple[Optional[Dict[str, Any]], _Times]]:
+        """Read several documents, and their times, in one round trip."""
         self.begin_rpc()
-        found = [self.get(path) for path in paths]
+        found = [(self.get(path), self.times_of(path)) for path in paths]
         hook, self.after_get_all_hook = self.after_get_all_hook, None
         if hook is not None:
             hook()
@@ -217,7 +226,7 @@ class FakeFirestore:
         projection: Optional[List[str]],
         group: bool = False,
         offset: int = 0,
-    ) -> List[Tuple[Path, Dict[str, Any]]]:
+    ) -> List[_Row]:
         """Run a query on one collection, or on every collection with its ID."""
         self.begin_rpc()
         depth = len(col_path)
@@ -253,15 +262,15 @@ class FakeFirestore:
         if limit is not None:
             rows = rows[:limit]
 
-        results: List[Tuple[Path, Dict[str, Any]]] = []
+        results: List[_Row] = []
         for path, data in rows:
             if projection is None:
                 self.reads[col_path[-1]] += 1
-                results.append((path, copy.deepcopy(data)))
+                results.append((path, copy.deepcopy(data), self.times_of(path)))
             else:
                 self.projected_reads[col_path[-1]] += 1
                 picked = {key: data[key] for key in projection if key in data}
-                results.append((path, copy.deepcopy(picked)))
+                results.append((path, copy.deepcopy(picked), self.times_of(path)))
         hook, self.after_query_hook = self.after_query_hook, None
         if hook is not None:
             hook()
@@ -277,16 +286,23 @@ class FakeFirestore:
         Firestore's code. google-api-core raises ValueError for that mismatch.
         """
         if self.precondition_error_shape == "status_mismatch":
-            code = "ALREADY_EXISTS" if isinstance(error, AlreadyExists) else "NOT_FOUND"
+            code = error.grpc_status_code.name  # type: ignore[attr-defined]
             return ValueError(
                 f"Code in Status proto (StatusCode.{code}) doesn't match status "
                 "code (StatusCode.RESOURCE_EXHAUSTED)"
             )
-        if self.precondition_error_shape == "resource_exhausted":
-            return ResourceExhausted(str(error))
         return error
 
-    def commit(self, ops: Sequence[_BatchOp]) -> None:
+    def commit(
+        self,
+        ops: Sequence[_BatchOp],
+        unchanged_since: Optional[Dict[Path, Optional[datetime]]] = None,
+    ) -> None:
+        """Apply writes, all or none.
+
+        `unchanged_since` holds, for the writes that have one, the update time
+        their document must still have.
+        """
         self.begin_rpc()
         self.commits += 1
         if self.fail_commit_at is not None and self.commits == self.fail_commit_at:
@@ -295,6 +311,14 @@ class FakeFirestore:
         request_bytes = 0
         created: set = set()
         for kind, path, data in ops:
+            if path in (unchanged_since or {}):
+                if self.times_of(path)[1] != (unchanged_since or {})[path]:
+                    raise self._precondition_error(
+                        FailedPrecondition(
+                            "the stored version does not match the required "
+                            f"base version: {'/'.join(path)}"
+                        )
+                    )
             if data is None:
                 continue
             _check_storable(data)
@@ -382,7 +406,7 @@ class FakeSnapshot:
         self,
         reference: Any,
         data: Optional[Dict[str, Any]],
-        times: Tuple[Optional[datetime], Optional[datetime]] = (None, None),
+        times: _Times = (None, None),
     ) -> None:
         self.reference = reference
         self.id: str = reference.id
@@ -394,8 +418,13 @@ class FakeSnapshot:
         return copy.deepcopy(self._data) if self._data is not None else None
 
 
-def _snapshot(ref: Any, data: Optional[Dict[str, Any]]) -> FakeSnapshot:
-    return FakeSnapshot(ref, data, ref._store.times.get(ref._path, (None, None)))
+def _masked(
+    data: Optional[Dict[str, Any]], field_paths: Optional[Iterable[str]]
+) -> Optional[Dict[str, Any]]:
+    """The fields of a document that a batch get was asked for."""
+    if data is None or field_paths is None:
+        return data
+    return {name: data[name] for name in field_paths if name in data}
 
 
 class _QueryState:
@@ -451,7 +480,7 @@ class _QueryState:
     def select(self, field_paths: Iterable[str]) -> Any:
         return self._derive(projection=list(field_paths))
 
-    def _rows(self) -> List[Tuple[Path, Dict[str, Any]]]:
+    def _rows(self) -> List[_Row]:
         return self._store.query(
             self._col_path,
             self._filters,
@@ -468,7 +497,7 @@ class _QueryState:
         query_vector: Sequence[float],
         limit: int,
         distance_result_field: Optional[str],
-    ) -> List[Tuple[Path, Dict[str, Any]]]:
+    ) -> List[_Row]:
         """The documents this query matches, nearest to a vector first."""
         if not 0 < limit <= MAX_NEAREST_NEIGHBORS:
             raise InvalidArgument(
@@ -477,16 +506,17 @@ class _QueryState:
             )
         self._store.nearest_limits.append(limit)
         scored = []
-        for path, data in self._rows():
+        for path, data, times in self._rows():
             vector = data.get(vector_field)
             if isinstance(vector, Vector) and len(vector) == len(query_vector):
-                scored.append((_cosine_distance(vector, query_vector), path, data))
+                distance = _cosine_distance(vector, query_vector)
+                scored.append((distance, path, data, times))
         scored.sort(key=lambda row: (row[0], row[1]))
-        rows = []
-        for distance, path, data in scored[:limit]:
+        rows: List[_Row] = []
+        for distance, path, data, times in scored[:limit]:
             if distance_result_field is not None:
                 data = {**data, distance_result_field: distance}
-            rows.append((path, data))
+            rows.append((path, data, times))
         return rows
 
 
@@ -498,8 +528,8 @@ class FakeQuery(_QueryState):
         return FakeQuery
 
     def stream(self) -> Iterator[FakeSnapshot]:
-        for path, data in self._rows():
-            yield _snapshot(FakeDocumentRef(self._store, path), data)
+        for path, data, times in self._rows():
+            yield FakeSnapshot(FakeDocumentRef(self._store, path), data, times)
 
     def find_nearest(
         self,
@@ -523,8 +553,8 @@ class FakeVectorQuery:
         self._rows = rows
 
     def stream(self) -> Iterator[FakeSnapshot]:
-        for path, data in self._rows():
-            yield _snapshot(FakeDocumentRef(self._store, path), data)
+        for path, data, times in self._rows():
+            yield FakeSnapshot(FakeDocumentRef(self._store, path), data, times)
 
 
 class FakeCollectionRef(FakeQuery):
@@ -552,13 +582,15 @@ class FakeDocumentRef:
 
     def get(self) -> FakeSnapshot:
         self._store.begin_rpc()
-        return _snapshot(self, self._store.get(self._path))
+        data = self._store.get(self._path)
+        return FakeSnapshot(self, data, self._store.times_of(self._path))
 
 
 class FakeBatch:
     def __init__(self, store: FakeFirestore) -> None:
         self._store = store
         self._ops: List[_BatchOp] = []
+        self._unchanged_since: Dict[Path, Optional[datetime]] = {}
 
     def set(self, ref: Any, data: Dict[str, Any], merge: bool = False) -> None:
         assert not merge, "the checkpointer never merges"
@@ -570,11 +602,13 @@ class FakeBatch:
     def update(self, ref: Any, data: Dict[str, Any]) -> None:
         self._ops.append(("update", ref._path, data))
 
-    def delete(self, ref: Any) -> None:
+    def delete(self, ref: Any, option: Any = None) -> None:
         self._ops.append(("delete", ref._path, None))
+        if option is not None:
+            self._unchanged_since[ref._path] = option.last_update_time
 
     def commit(self) -> None:
-        self._store.commit(self._ops)
+        self._store.commit(self._ops, self._unchanged_since)
 
 
 class FakeTransport:
@@ -609,12 +643,19 @@ class FakeClient:
     def batch(self) -> FakeBatch:
         return FakeBatch(self.store)
 
-    def get_all(self, refs: Iterable[FakeDocumentRef]) -> Iterator[FakeSnapshot]:
+    def write_option(self, *, last_update_time: Any) -> SimpleNamespace:
+        return SimpleNamespace(last_update_time=last_update_time)
+
+    def get_all(
+        self,
+        refs: Iterable[FakeDocumentRef],
+        field_paths: Optional[Iterable[str]] = None,
+    ) -> Iterator[FakeSnapshot]:
         # Firestore returns the documents of a batch get in no particular order.
         refs = list(refs)[::-1]
         found = self.store.get_all([ref._path for ref in refs])
-        for ref, data in zip(refs, found):
-            yield _snapshot(ref, data)
+        for ref, (data, times) in zip(refs, found):
+            yield FakeSnapshot(ref, _masked(data, field_paths), times)
 
 
 # -- asynchronous facade ---------------------------------------------------
@@ -625,8 +666,8 @@ class FakeAsyncQuery(_QueryState):
         return FakeAsyncQuery
 
     async def stream(self) -> AsyncIterator[FakeSnapshot]:
-        for path, data in self._rows():
-            yield _snapshot(FakeAsyncDocumentRef(self._store, path), data)
+        for path, data, times in self._rows():
+            yield FakeSnapshot(FakeAsyncDocumentRef(self._store, path), data, times)
 
     def find_nearest(
         self,
@@ -650,8 +691,8 @@ class FakeAsyncVectorQuery:
         self._rows = rows
 
     async def stream(self) -> AsyncIterator[FakeSnapshot]:
-        for path, data in self._rows():
-            yield _snapshot(FakeAsyncDocumentRef(self._store, path), data)
+        for path, data, times in self._rows():
+            yield FakeSnapshot(FakeAsyncDocumentRef(self._store, path), data, times)
 
 
 class FakeAsyncCollectionRef(FakeAsyncQuery):
@@ -679,12 +720,13 @@ class FakeAsyncDocumentRef:
 
     async def get(self) -> FakeSnapshot:
         self._store.begin_rpc()
-        return _snapshot(self, self._store.get(self._path))
+        data = self._store.get(self._path)
+        return FakeSnapshot(self, data, self._store.times_of(self._path))
 
 
 class FakeAsyncBatch(FakeBatch):
     async def commit(self) -> None:  # type: ignore[override]
-        self._store.commit(self._ops)
+        self._store.commit(self._ops, self._unchanged_since)
 
 
 class FakeAsyncClient:
@@ -704,10 +746,15 @@ class FakeAsyncClient:
     def batch(self) -> FakeAsyncBatch:
         return FakeAsyncBatch(self.store)
 
+    def write_option(self, *, last_update_time: Any) -> SimpleNamespace:
+        return SimpleNamespace(last_update_time=last_update_time)
+
     async def get_all(
-        self, refs: Iterable[FakeAsyncDocumentRef]
+        self,
+        refs: Iterable[FakeAsyncDocumentRef],
+        field_paths: Optional[Iterable[str]] = None,
     ) -> AsyncIterator[FakeSnapshot]:
         refs = list(refs)[::-1]
         found = self.store.get_all([ref._path for ref in refs])
-        for ref, data in zip(refs, found):
-            yield _snapshot(ref, data)
+        for ref, (data, times) in zip(refs, found):
+            yield FakeSnapshot(ref, _masked(data, field_paths), times)

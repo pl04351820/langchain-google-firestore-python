@@ -93,7 +93,7 @@ precision.
 | `search` with `filter` | Queries on the ID range, 100 items per page. The filter is applied to the items read, until `limit` items pass it. |
 | `search` with `query` | One nearest-neighbour query on the vector collection, then one batch get for the items it points to. Repeated with more neighbours when the filter drops too many. |
 | `list_namespaces` | Key-range queries of 50 items that return only `namespace` and `expires_at`. After each page the scan jumps past the last namespace, so the cost follows the number of namespaces, not the number of items. |
-| `sweep_ttl` | One query per collection on `expires_at`, then commits that delete what they return. |
+| `sweep_ttl` | Per collection, key-only queries on `expires_at` of up to 500 documents, each followed by one commit that deletes them. A delete only goes through if the document was not written since the query. |
 
 Within one `batch`, reads see the store as it was before the batch. Writes are
 applied after the reads, and the last write of an item wins.
@@ -188,7 +188,10 @@ item and `expires_at` on its vectors. A `put` without a TTL clears them.
 
 - Reading an item with `get` or `search` pushes its expiry back by
   `ttl_minutes`. `refresh_ttl=False`, or `refresh_on_read: False` in the
-  configuration, turns that off. The refresh is one more commit per read.
+  configuration, turns that off. The refresh is one more commit per read. If
+  it finds an item or a vector deleted since the read, it looks up what is
+  left and refreshes that; any other failure of the refresh is raised by the
+  read.
 - An expired item is still returned until it is deleted, unless the store is
   created with `ttl={"omit_expired": True}`.
 - Nothing deletes expired items by default. Either add a Firestore TTL policy
@@ -203,7 +206,12 @@ item and `expires_at` on its vectors. A `put` without a TTL clears them.
   ```
 
   or call `sweep_ttl()`, which deletes them at once and returns how many items
-  it deleted.
+  it deleted. An item that is read or written again while the sweep runs has a
+  new expiry and is left alone.
+
+A TTL policy deletes an item and its vectors at different moments. An expired
+item that is read after some of its vectors are gone lives on without them,
+and a query does not find it by their texts until it is put again.
 
 `sweep_interval_minutes` is not used. The store starts no background thread.
 

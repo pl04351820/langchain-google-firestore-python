@@ -32,12 +32,13 @@ from typing import (
     List,
     NamedTuple,
     Optional,
+    Set,
     Tuple,
     cast,
 )
 from urllib.parse import quote
 
-from google.api_core.exceptions import NotFound, ResourceExhausted
+from google.api_core.exceptions import FailedPrecondition, NotFound
 from google.cloud import firestore  # type: ignore
 from google.cloud.firestore_v1.base_query import FieldFilter  # type: ignore
 from google.cloud.firestore_v1.base_vector_query import (  # type: ignore
@@ -64,7 +65,11 @@ from langgraph.store.base import (
 )
 
 from .common import async_client_with_user_agent, client_with_user_agent
-from .langgraph_checkpoint_utils import _AsyncBatchWriter, _BatchWriter
+from .langgraph_checkpoint_utils import (
+    WRITE_BATCH_SIZE,
+    _AsyncBatchWriter,
+    _BatchWriter,
+)
 from .version import __version__
 
 if TYPE_CHECKING:
@@ -122,12 +127,15 @@ _RANGE_OPERATORS: Dict[str, Callable[[Any, Any], bool]] = {
 }
 _OPERATORS = {"$eq", "$ne", *_RANGE_OPERATORS}
 
-# The errors that mean an `update` found no document. Firestore answers
-# NOT_FOUND. A rejected write does not always arrive as its own error, though:
-# against a real database the call for one has been seen to end as
-# RESOURCE_EXHAUSTED with Firestore's code only in its status details, and
-# google-api-core then raises ValueError because the two codes disagree.
-_UPDATE_REJECTED = (NotFound, ResourceExhausted, ValueError)
+# How a commit fails when one of its writes finds its document changed:
+# NOT_FOUND for an `update` of a document that is gone, FAILED_PRECONDITION
+# for a delete of a document that was written again. Against a real database
+# such a call has also been seen to end as RESOURCE_EXHAUSTED with Firestore's
+# code only in its status details; google-api-core raises ValueError for that
+# mismatch. A ValueError can have other causes, so none of these is taken at
+# its word: the caller reads which of its documents changed, and raises the
+# error again if none did.
+_WRITE_REJECTED = (NotFound, FailedPrecondition, ValueError)
 
 # (kind, document reference, document data); kind is "set", "update" or "delete".
 _WriteOp = Tuple[str, Any, Optional[Dict[str, Any]]]
@@ -581,6 +589,44 @@ def _refresh_writes(snapshot: Any, vectors: Any, now: datetime) -> List[_WriteOp
     return writes
 
 
+def _existing_refreshes(
+    groups: Sequence[List[_WriteOp]], existing: Set[str]
+) -> List[List[_WriteOp]]:
+    """Drop the refresh writes whose document is gone.
+
+    `existing` holds the paths of the documents that are still there. The
+    first write of a group is the one of the item; when the item is gone, so
+    is the group.
+    """
+    return [
+        [write for write in group if write[1].path in existing]
+        for group in groups
+        if group[0][1].path in existing
+    ]
+
+
+def _delete_if_unchanged(firestore_client: Any, snapshots: Sequence[Any]) -> Any:
+    """A batch that deletes documents unless they were written since read."""
+    batch = firestore_client.batch()
+    for snapshot in snapshots:
+        unchanged = firestore_client.write_option(last_update_time=snapshot.update_time)
+        batch.delete(snapshot.reference, option=unchanged)
+    return batch
+
+
+def _unchanged(snapshots: Sequence[Any], update_times: Dict[str, Any]) -> List[Any]:
+    """The snapshots of the documents that are still as they were read.
+
+    `update_times` maps the path of each document that exists to the time it
+    was last written.
+    """
+    return [
+        snapshot
+        for snapshot in snapshots
+        if update_times.get(snapshot.reference.path) == snapshot.update_time
+    ]
+
+
 class FirestoreStore(BaseStore):
     """LangGraph store backed by Google Cloud Firestore (Native mode).
 
@@ -953,25 +999,28 @@ class FirestoreStore(BaseStore):
             for snapshot in snapshots
             if (snapshot.to_dict() or {}).get("ttl_minutes") is not None
         ]
-        writer = _BatchWriter(self.client)
-        try:
-            for group in groups:
-                for kind, ref, data in group:
-                    writer.add(kind, ref, data)
-            writer.flush()
-            return
-        except _UPDATE_REJECTED:
-            pass
-        # An item or one of its vectors was deleted since it was read. Refresh
-        # the others one item at a time.
-        for group in groups:
+        while groups:
             writer = _BatchWriter(self.client)
             try:
-                for kind, ref, data in group:
-                    writer.add(kind, ref, data)
+                for group in groups:
+                    for kind, ref, data in group:
+                        writer.add(kind, ref, data)
                 writer.flush()
-            except _UPDATE_REJECTED:
-                continue
+                return
+            except _WRITE_REJECTED:
+                # An item or a vector was deleted since it was read: refresh
+                # what is left.
+                refs = [ref for group in groups for _, ref, _ in group]
+                existing = set(self._update_times_sync(refs))
+                remaining = _existing_refreshes(groups, existing)
+                if sum(map(len, remaining)) == len(refs):
+                    raise
+                groups = remaining
+
+    def _update_times_sync(self, refs: Sequence[Any]) -> Dict[str, Any]:
+        """When each document was last written, by path; only those that exist."""
+        found = self.client.get_all(refs, field_paths=["expires_at"])
+        return {snap.reference.path: snap.update_time for snap in found if snap.exists}
 
     def _put_sync(
         self,
@@ -1009,6 +1058,9 @@ class FirestoreStore(BaseStore):
     def sweep_ttl(self) -> int:
         """Delete the items that have expired, with their vectors.
 
+        An item that is read or written again while the sweep runs has a new
+        expiry, and is left alone.
+
         A Firestore TTL policy on the `expires_at` field of both collections
         does the same without a call, within about a day of the expiry.
 
@@ -1016,17 +1068,34 @@ class FirestoreStore(BaseStore):
             The number of items deleted.
         """
         items, vectors = self._collections(self.client)
-        now = _utcnow()
-        expired = FieldFilter("expires_at", "<=", now)
-        writer = _BatchWriter(self.client)
-        deleted = 0
-        for snapshot in list(items.where(filter=expired).select([_NAME]).stream()):
-            deleted += 1
-            writer.add("delete", snapshot.reference)
-        for snapshot in list(vectors.where(filter=expired).select([_NAME]).stream()):
-            writer.add("delete", snapshot.reference)
-        writer.flush()
+        expired = FieldFilter("expires_at", "<=", _utcnow())
+        deleted = self._sweep_sync(items.where(filter=expired))
+        self._sweep_sync(vectors.where(filter=expired))
         return deleted
+
+    def _sweep_sync(self, expired: Any) -> int:
+        """Delete the documents of a query, a page at a time; returns how many."""
+        deleted = 0
+        while True:
+            page = list(expired.select([_NAME]).limit(WRITE_BATCH_SIZE).stream())
+            removed = self._delete_unchanged_sync(page)
+            deleted += removed
+            if len(page) < WRITE_BATCH_SIZE or not removed:
+                return deleted
+
+    def _delete_unchanged_sync(self, snapshots: Sequence[Any]) -> int:
+        """Delete documents that were not written since they were read."""
+        while snapshots:
+            try:
+                _delete_if_unchanged(self.client, snapshots).commit()
+                return len(snapshots)
+            except _WRITE_REJECTED:
+                refs = [snapshot.reference for snapshot in snapshots]
+                unchanged = _unchanged(snapshots, self._update_times_sync(refs))
+                if len(unchanged) == len(snapshots):
+                    raise
+                snapshots = unchanged
+        return 0
 
     # ------------------------------------------------------------------
     # Asynchronous
@@ -1158,23 +1227,28 @@ class FirestoreStore(BaseStore):
             for snapshot in snapshots
             if (snapshot.to_dict() or {}).get("ttl_minutes") is not None
         ]
-        writer = _AsyncBatchWriter(self.async_client)
-        try:
-            for group in groups:
-                for kind, ref, data in group:
-                    await writer.add(kind, ref, data)
-            await writer.flush()
-            return
-        except _UPDATE_REJECTED:
-            pass
-        for group in groups:
+        while groups:
             writer = _AsyncBatchWriter(self.async_client)
             try:
-                for kind, ref, data in group:
-                    await writer.add(kind, ref, data)
+                for group in groups:
+                    for kind, ref, data in group:
+                        await writer.add(kind, ref, data)
                 await writer.flush()
-            except _UPDATE_REJECTED:
-                continue
+                return
+            except _WRITE_REJECTED:
+                refs = [ref for group in groups for _, ref, _ in group]
+                existing = set(await self._update_times_async(refs))
+                remaining = _existing_refreshes(groups, existing)
+                if sum(map(len, remaining)) == len(refs):
+                    raise
+                groups = remaining
+
+    async def _update_times_async(self, refs: Sequence[Any]) -> Dict[str, Any]:
+        """When each document was last written, by path; only those that exist."""
+        found = self.async_client.get_all(refs, field_paths=["expires_at"])
+        return {
+            snap.reference.path: snap.update_time async for snap in found if snap.exists
+        }
 
     async def _put_async(
         self,
@@ -1215,14 +1289,32 @@ class FirestoreStore(BaseStore):
             return await asyncio.to_thread(self.sweep_ttl)
 
         items, vectors = self._collections(self.async_client)
-        now = _utcnow()
-        expired = FieldFilter("expires_at", "<=", now)
-        writer = _AsyncBatchWriter(self.async_client)
-        deleted = 0
-        async for snapshot in items.where(filter=expired).select([_NAME]).stream():
-            deleted += 1
-            await writer.add("delete", snapshot.reference)
-        async for snapshot in vectors.where(filter=expired).select([_NAME]).stream():
-            await writer.add("delete", snapshot.reference)
-        await writer.flush()
+        expired = FieldFilter("expires_at", "<=", _utcnow())
+        deleted = await self._sweep_async(items.where(filter=expired))
+        await self._sweep_async(vectors.where(filter=expired))
         return deleted
+
+    async def _sweep_async(self, expired: Any) -> int:
+        """Delete the documents of a query, a page at a time; returns how many."""
+        deleted = 0
+        while True:
+            query = expired.select([_NAME]).limit(WRITE_BATCH_SIZE)
+            page = [snapshot async for snapshot in query.stream()]
+            removed = await self._delete_unchanged_async(page)
+            deleted += removed
+            if len(page) < WRITE_BATCH_SIZE or not removed:
+                return deleted
+
+    async def _delete_unchanged_async(self, snapshots: Sequence[Any]) -> int:
+        """Delete documents that were not written since they were read."""
+        while snapshots:
+            try:
+                await _delete_if_unchanged(self.async_client, snapshots).commit()
+                return len(snapshots)
+            except _WRITE_REJECTED:
+                refs = [snapshot.reference for snapshot in snapshots]
+                unchanged = _unchanged(snapshots, await self._update_times_async(refs))
+                if len(unchanged) == len(snapshots):
+                    raise
+                snapshots = unchanged
+        return 0

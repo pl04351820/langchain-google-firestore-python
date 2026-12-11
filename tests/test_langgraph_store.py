@@ -35,7 +35,11 @@ from fake_firestore import (
     FakeClient,
     FakeFirestore,
 )
-from google.api_core.exceptions import InvalidArgument
+from google.api_core.exceptions import (
+    FailedPrecondition,
+    InvalidArgument,
+    ResourceExhausted,
+)
 from google.cloud.firestore_v1.vector import Vector  # type: ignore
 from langgraph.store.base import (
     GetOp,
@@ -1109,7 +1113,7 @@ def test_refresh_on_read_can_be_turned_off_for_the_store(
     assert _expiry(api, "$n!a") == clock.now + timedelta(minutes=10)
 
 
-@pytest.mark.parametrize("shape", [None, "status_mismatch", "resource_exhausted"])
+@pytest.mark.parametrize("shape", [None, "status_mismatch"])
 def test_refreshing_survives_an_item_deleted_since_it_was_read(
     new_store: Callable[..., _Api], clock: _Clock, shape: Optional[str]
 ) -> None:
@@ -1127,6 +1131,49 @@ def test_refreshing_survives_an_item_deleted_since_it_was_read(
     assert _keys(api.search(("n",))) == ["a", "b"]
     assert api.item_ids() == ["$n!b"]
     assert _expiry(api, "$n!b") == clock.now + timedelta(minutes=10)
+
+
+def test_refreshing_an_item_does_not_need_all_of_its_vectors(
+    new_store: Callable[..., _Api], clock: _Clock
+) -> None:
+    api = new_store(index=letter_index(["chunks[*]"]))
+    api.put(("n",), "a", {"chunks": ["aaa", "bbb"]}, ttl=10)
+    api.put(("n",), "b", {"chunks": ["ccc"]}, ttl=10)
+    clock.advance(minutes=5)
+    # A TTL policy deletes an item and its vectors at different moments.
+    del api.backend.docs[(VECTORS, "$n!a!0000001")]
+
+    api.backend.reset_counters()
+    assert _keys(api.search(("n",))) == ["a", "b"]
+    # The search, a rejected commit, a look at what is left, and a commit.
+    assert api.backend.rpcs == 4
+    refreshed = clock.now + timedelta(minutes=10)
+    assert (_expiry(api, "$n!a"), _expiry(api, "$n!b")) == (refreshed, refreshed)
+    assert api.vector_ids() == ["$n!a!0000000", "$n!b!0000000"]
+    for vector_id in api.vector_ids():
+        assert api.backend.docs[(VECTORS, vector_id)]["expires_at"] == refreshed
+
+
+@pytest.mark.parametrize(
+    "error", [ResourceExhausted("Quota exceeded."), ValueError("not about a document")]
+)
+def test_a_refresh_that_fails_for_another_reason_raises(
+    new_store: Callable[..., _Api], clock: _Clock, error: Exception
+) -> None:
+    api = new_store()
+    api.put(("n",), "a", {}, ttl=10)
+    before = _expiry(api, "$n!a")
+    clock.advance(minutes=5)
+
+    api.backend.reset_counters()
+    api.backend.commit_failure = error
+    api.backend.fail_commit_at = 1
+    with pytest.raises(type(error)) as raised:
+        api.get(("n",), "a")
+    assert raised.value is error
+    # The refresh is not sent a second time.
+    assert api.backend.commits == 1
+    assert _expiry(api, "$n!a") == before
 
 
 def test_sweep_ttl_deletes_expired_items_and_their_vectors(
@@ -1148,6 +1195,95 @@ def test_sweep_ttl_deletes_expired_items_and_their_vectors(
     assert api.sweep_ttl() == 0
     assert api.item_ids() == ["$n!c"]
     assert api.vector_ids() == ["$n!c!0000000"]
+
+
+@pytest.mark.parametrize("shape", [None, "status_mismatch"])
+def test_sweep_ttl_spares_an_item_that_is_read_or_written_meanwhile(
+    new_store: Callable[..., _Api], clock: _Clock, shape: Optional[str]
+) -> None:
+    api = new_store(index=letter_index())
+    for key in ("deleted", "read", "stale", "written"):
+        api.put(("n",), key, {"text": "aaa"}, ttl=1)
+    clock.advance(minutes=2)
+    other = FirestoreStore(
+        client=FakeClient(api.backend), index=letter_index()  # type: ignore[arg-type]
+    )
+    # A real database does not always report a rejected delete as
+    # FailedPrecondition.
+    api.backend.precondition_error_shape = shape
+
+    def meanwhile() -> None:
+        other.delete(("n",), "deleted")
+        other.get(("n",), "read")  # pushes its expiry back
+        other.put(("n",), "written", {"text": "bbb"})  # has no expiry any more
+
+    # Runs right after the sweep has read which items have expired.
+    api.backend.after_query_hook = meanwhile
+    assert api.sweep_ttl() == 1
+    assert api.item_ids() == ["$n!read", "$n!written"]
+    assert api.vector_ids() == ["$n!read!0000000", "$n!written!0000000"]
+    assert _expiry(api, "$n!read") == clock.now + timedelta(minutes=1)
+    assert api.item_doc("$n!written")["value"] == {"text": "bbb"}
+
+
+def test_sweep_ttl_deletes_a_page_at_a_time(
+    new_store: Callable[..., _Api], clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(langgraph_store, "WRITE_BATCH_SIZE", 2)
+    api = new_store()
+    api.batch([PutOp(("n",), f"k{i}", {}, ttl=1) for i in range(5)])
+    api.put(("n",), "kept", {}, ttl=10)
+    clock.advance(minutes=2)
+
+    api.backend.reset_counters()
+    assert api.sweep_ttl() == 5
+    assert api.item_ids() == ["$n!kept"]
+    # Three pages of items, each read in full and then deleted in a commit of
+    # its own, and one empty page of vectors.
+    assert (api.backend.rpcs, api.backend.commits) == (7, 3)
+    assert all(len(commit) <= 2 for commit in api.backend.commit_log[-3:])
+
+
+def test_sweep_ttl_stops_at_a_page_it_can_delete_nothing_of(
+    new_store: Callable[..., _Api], clock: _Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(langgraph_store, "WRITE_BATCH_SIZE", 2)
+    api = new_store()
+    api.batch([PutOp(("n",), key, {}, ttl=1) for key in ("a", "b", "c")])
+    clock.advance(minutes=2)
+    other = FirestoreStore(client=FakeClient(api.backend))  # type: ignore[arg-type]
+
+    def rewrite_as_expired() -> None:
+        other.batch([PutOp(("n",), key, {}, ttl=-1) for key in ("a", "b")])
+
+    # The first page is written again, still expired, before it is deleted.
+    api.backend.after_query_hook = rewrite_as_expired
+    assert api.sweep_ttl() == 0
+    assert api.item_ids() == ["$n!a", "$n!b", "$n!c"]
+    # The next sweep finds them unchanged and deletes them.
+    assert api.sweep_ttl() == 3
+
+
+@pytest.mark.parametrize(
+    "error",
+    [FailedPrecondition("The database is busy."), ValueError("not about a document")],
+)
+def test_a_sweep_that_fails_for_another_reason_raises(
+    new_store: Callable[..., _Api], clock: _Clock, error: Exception
+) -> None:
+    api = new_store()
+    api.put(("n",), "a", {}, ttl=1)
+    clock.advance(minutes=2)
+
+    api.backend.reset_counters()
+    api.backend.commit_failure = error
+    api.backend.fail_commit_at = 1
+    with pytest.raises(type(error)) as raised:
+        api.sweep_ttl()
+    assert raised.value is error
+    # The delete is not sent a second time.
+    assert api.backend.commits == 1
+    assert api.item_ids() == ["$n!a"]
 
 
 # ---------------------------------------------------------------------------

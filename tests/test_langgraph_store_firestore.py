@@ -27,10 +27,12 @@ the data model guide describes, with 8 dimensions, on the collection
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import time
 from collections.abc import Iterator
 from typing import Any, Dict, List, Tuple, TypedDict
+from unittest.mock import patch
 
 import pytest
 from firestore_backend import async_client, backend_available, sync_client
@@ -39,7 +41,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.store.base import BaseStore, GetOp, PutOp, SearchOp
 from letter_embeddings import cosine, letter_index
 
-from langchain_google_firestore import FirestoreStore
+from langchain_google_firestore import FirestoreStore, langgraph_store
 from langchain_google_firestore.langgraph_store import (
     NAMESPACE_PAGE_SIZE,
     SCAN_PAGE_SIZE,
@@ -293,6 +295,79 @@ def test_batch_and_ttl(collection: str) -> None:
     assert store.sweep_ttl() == 1
     assert _ids(client, collection) == ["$n!k", "$n!kept"]
     assert _ids(client, collection + "Vectors") == ["$n!k!0000000", "$n!kept!0000000"]
+
+
+@pytest.fixture(params=["sync", "async"])
+def new_store(request: pytest.FixtureRequest, collection: str) -> Any:
+    """Makes stores on the test collection, with a sync or an async client."""
+
+    def make(**kwargs: Any) -> FirestoreStore:
+        if request.param == "sync":
+            return FirestoreStore(collection, client=sync_client(), **kwargs)
+        return FirestoreStore(collection, async_client=async_client(), **kwargs)
+
+    return make
+
+
+def test_reading_an_item_refreshes_it_without_a_vector_that_is_gone(
+    collection: str, new_store: Any
+) -> None:
+    client = sync_client()
+    items, vectors = collection, collection + "Vectors"
+    store = new_store(index=letter_index(["chunks[*]"]))
+    writer = FirestoreStore(
+        collection, client=client, index=letter_index(["chunks[*]"])
+    )
+    writer.put(("n",), "a", {"chunks": ["aaa", "bbb"]}, ttl=60)
+    writer.put(("n",), "b", {"chunks": ["ccc"]}, ttl=60)
+    before = client.collection(items).document("$n!a").get().get("expires_at")
+    # A TTL policy deletes an item and its vectors at different moments.
+    client.collection(vectors).document("$n!a!0000001").delete()
+
+    if store._has_sync_client:
+        found = store.search(("n",))
+    else:
+        found = asyncio.run(store.asearch(("n",)))
+    assert _keys(found) == ["a", "b"]
+
+    after = client.collection(items).document("$n!a").get().get("expires_at")
+    assert after > before
+    assert _ids(client, vectors) == ["$n!a!0000000", "$n!b!0000000"]
+    for vector_id in _ids(client, vectors):
+        vector = client.collection(vectors).document(vector_id).get()
+        assert vector.get("expires_at") > before
+
+
+def test_sweep_spares_an_item_that_is_read_meanwhile(
+    collection: str, new_store: Any
+) -> None:
+    client = sync_client()
+    store = new_store(index=letter_index())
+    reader = FirestoreStore(collection, client=client, index=letter_index())
+    # 0.02 minutes is 1.2 seconds.
+    for key in ("read", "stale"):
+        reader.put(("n",), key, {"text": "aaa"}, ttl=0.02)
+    time.sleep(1.5)
+
+    delete_if_unchanged = langgraph_store._delete_if_unchanged
+    read: List[str] = []
+
+    def read_first(firestore_client: Any, snapshots: Any) -> Any:
+        # The sweep has read which documents have expired, and is about to
+        # delete them. Reading an item now pushes its expiry back.
+        if not read:
+            read.append("read")
+            assert reader.get(("n",), "read") is not None
+        return delete_if_unchanged(firestore_client, snapshots)
+
+    with patch.object(langgraph_store, "_delete_if_unchanged", read_first):
+        if store._has_sync_client:
+            deleted = store.sweep_ttl()
+        else:
+            deleted = asyncio.run(store.asweep_ttl())
+    assert deleted == 1
+    assert _ids(client, collection) == ["$n!read"]
+    assert _ids(client, collection + "Vectors") == ["$n!read!0000000"]
 
 
 @pytest.mark.asyncio

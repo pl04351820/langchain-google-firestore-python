@@ -17,33 +17,13 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
-import operator
-import re
 import uuid
 from collections.abc import Iterable, Sequence
-from datetime import datetime, timedelta, timezone
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Callable,
-    Dict,
-    List,
-    NamedTuple,
-    Optional,
-    Set,
-    Tuple,
-    cast,
-)
-from urllib.parse import quote
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 
-from google.api_core.exceptions import FailedPrecondition, NotFound
 from google.cloud import firestore  # type: ignore
 from google.cloud.firestore_v1.base_query import FieldFilter  # type: ignore
-from google.cloud.firestore_v1.base_vector_query import (  # type: ignore
-    DistanceMeasure,
-)
 from google.cloud.firestore_v1.vector import Vector  # type: ignore
 from langgraph.store.base import (
     BaseStore,
@@ -52,16 +32,12 @@ from langgraph.store.base import (
     InvalidNamespaceError,
     Item,
     ListNamespacesOp,
-    MatchCondition,
     Op,
     PutOp,
     Result,
-    SearchItem,
     SearchOp,
     TTLConfig,
     ensure_embeddings,
-    get_text_at_path,
-    tokenize_path,
 )
 
 from .common import async_client_with_user_agent, client_with_user_agent
@@ -71,6 +47,45 @@ from .langgraph_checkpoint_utils import (
     _BatchWriter,
     _grpc_transport,
 )
+from .langgraph_store_utils import (
+    _AFTER_KEYS,
+    _KEY_MARK,
+    _MAX_ITEM_VECTORS,
+    _NAME,
+    _NEIGHBOR_FACTOR,
+    _WRITE_REJECTED,
+    MAX_NEAREST_NEIGHBORS,
+    MAX_VECTOR_DIMENSIONS,
+    NAMESPACE_PAGE_SIZE,
+    SCAN_PAGE_SIZE,
+    VECTOR_COLLECTION_SUFFIX,
+    _check_filter,
+    _check_labels,
+    _delete_if_unchanged,
+    _existing_refreshes,
+    _hit,
+    _id_range_query,
+    _is_expired,
+    _item,
+    _item_id,
+    _namespace_id,
+    _NamespaceScan,
+    _nearest_query,
+    _neighbor_count,
+    _PendingPut,
+    _rank,
+    _refresh_writes,
+    _search_item,
+    _subtree_range,
+    _texts_to_embed,
+    _tokenized,
+    _unchanged,
+    _utcnow,
+    _value_fields,
+    _vector_id,
+    _visible,
+    _WriteOp,
+)
 from .version import __version__
 
 if TYPE_CHECKING:
@@ -78,582 +93,6 @@ if TYPE_CHECKING:
 
 USER_AGENT = "langchain-google-firestore-python:store/" + __version__
 DEFAULT_COLLECTION = "LangGraphStore"
-VECTOR_COLLECTION_SUFFIX = "Vectors"
-
-SCAN_PAGE_SIZE = 100
-NAMESPACE_PAGE_SIZE = 50
-# Firestore's limits on vector search.
-MAX_VECTOR_DIMENSIONS = 2048
-MAX_NEAREST_NEIGHBORS = 1000
-
-# A semantic search asks for more neighbours than it returns, because several
-# vectors can belong to one item and some hits are dropped by the filter.
-_NEIGHBOR_FACTOR = 4
-_MIN_NEIGHBORS = 20
-
-# An item's document ID is its namespace and key:
-#
-#     $users$u1!profile        namespace ("users", "u1"), key "profile"
-#
-# Labels and keys are percent-encoded, which leaves no character below "%",
-# so "!", "#" and "$" can only be the separators written here. They sort
-# before "%" and therefore before every label character. Sorted by ID, the
-# items of a namespace come first, then the namespaces below it, and nothing
-# else falls in between: a namespace and everything under it is one ID range.
-_LABEL_MARK = "$"
-_KEY_MARK = "!"
-_HASHED_KEY_MARK = "#"
-_AFTER_KEYS = '"'
-_AFTER_SUBTREE = "%"
-_MAX_NAMESPACE_ID_BYTES = 1200
-_MAX_ITEM_ID_BYTES = 1400
-# The ID of a vector document ends in the number of the vector within its
-# item, always written with this many digits: sorted by ID, the vectors of an
-# item are then in the order of their numbers, and those from some number on
-# are one ID range.
-_VECTOR_NUMBER_DIGITS = 7
-_MAX_ITEM_VECTORS = 10**_VECTOR_NUMBER_DIGITS
-
-_NAME = "__name__"
-_DISTANCE_FIELD = "distance"
-_RESERVED_FIELD_NAME = re.compile(r"__.*__")
-_MAX_NATIVE_DEPTH = 18
-# Firestore limits the path of a field: the names from the top of the document
-# down to the field, with one byte between them. An element of a list counts
-# as an empty name.
-_MAX_FIELD_PATH_BYTES = 1500
-_INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
-
-_RANGE_OPERATORS: Dict[str, Callable[[Any, Any], bool]] = {
-    "$gt": operator.gt,
-    "$gte": operator.ge,
-    "$lt": operator.lt,
-    "$lte": operator.le,
-}
-_OPERATORS = {"$eq", "$ne", *_RANGE_OPERATORS}
-
-# How a commit fails when one of its writes finds its document changed:
-# NOT_FOUND for an `update` of a document that is gone, FAILED_PRECONDITION
-# for a delete of a document that was written again. Against a real database
-# such a call has also been seen to end as RESOURCE_EXHAUSTED with Firestore's
-# code only in its status details; google-api-core raises ValueError for that
-# mismatch. A ValueError can have other causes, so none of these is taken at
-# its word: the caller reads which of its documents changed, and raises the
-# error again if none did.
-_WRITE_REJECTED = (NotFound, FailedPrecondition, ValueError)
-
-# (kind, document reference, document data); kind is "set", "update" or "delete".
-_WriteOp = Tuple[str, Any, Optional[Dict[str, Any]]]
-
-
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-# ---------------------------------------------------------------------------
-# Namespaces and document IDs
-# ---------------------------------------------------------------------------
-
-
-def _check_labels(labels: Sequence[str]) -> None:
-    """Apply the label rules of `BaseStore` to ops passed straight to `batch`."""
-    for label in labels:
-        if not isinstance(label, str):
-            raise InvalidNamespaceError(
-                f"Invalid namespace label '{label}' found in {tuple(labels)}. "
-                f"Namespace labels must be strings, but got {type(label).__name__}."
-            )
-        if not label:
-            raise InvalidNamespaceError(
-                f"Namespace labels cannot be empty strings. Got {tuple(labels)}"
-            )
-        if "." in label or "\x00" in label:
-            raise InvalidNamespaceError(
-                f"Invalid namespace label '{label}' found in {tuple(labels)}. "
-                "Namespace labels cannot contain periods ('.') or NUL bytes."
-            )
-
-
-def _namespace_id(namespace: Sequence[str]) -> str:
-    """Encode a namespace as the start of a document ID."""
-    encoded = "".join(_LABEL_MARK + quote(label, safe="") for label in namespace)
-    if len(encoded) > _MAX_NAMESPACE_ID_BYTES:
-        raise InvalidNamespaceError(
-            f"Namespace {tuple(namespace)} is too long to be part of a Firestore "
-            f"document ID: {len(encoded)} bytes encoded, limit "
-            f"{_MAX_NAMESPACE_ID_BYTES}."
-        )
-    return encoded
-
-
-def _item_id(namespace: Sequence[str], key: str) -> str:
-    """Document ID of the item with this namespace and key."""
-    prefix = _namespace_id(namespace) + _KEY_MARK
-    encoded = prefix + quote(key, safe="")
-    if len(encoded) > _MAX_ITEM_ID_BYTES:
-        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
-        encoded = prefix + _HASHED_KEY_MARK + digest
-    return encoded
-
-
-def _vector_id(item_id: str, index: int) -> str:
-    return f"{item_id}{_KEY_MARK}{index:0{_VECTOR_NUMBER_DIGITS}d}"
-
-
-def _subtree_range(namespace: Sequence[str]) -> Tuple[str, str]:
-    """The ID range [start, end) of a namespace and of every namespace below it."""
-    base = _namespace_id(namespace)
-    if not base:
-        return _LABEL_MARK, _AFTER_SUBTREE
-    return base + _KEY_MARK, base + _AFTER_SUBTREE
-
-
-def _id_range_query(
-    collection: Any, start: str, end: str, after_start: bool = False
-) -> Any:
-    """Query the documents whose ID is in [start, end), in ID order.
-
-    With `after_start`, the range begins just after `start` instead.
-    """
-    lower = FieldFilter(_NAME, ">" if after_start else ">=", collection.document(start))
-    upper = FieldFilter(_NAME, "<", collection.document(end))
-    return collection.where(filter=lower).where(filter=upper)
-
-
-# ---------------------------------------------------------------------------
-# Values
-# ---------------------------------------------------------------------------
-
-
-def _is_native(value: Any, depth: int = 0, path_bytes: int = len("value")) -> bool:
-    """Whether Firestore can hold a JSON value as a field of its own types.
-
-    Firestore has no array directly inside an array, no empty or `__x__` map
-    key, no integer beyond 64 bits, at most 20 levels of nesting, and no field
-    path over 1,500 bytes. `path_bytes` is the size of the path down to
-    `value`; an item's value is the field `value` of its document.
-    """
-    if value is None or isinstance(value, (bool, float, str)):
-        return True
-    if isinstance(value, int):
-        return _INT64_MIN <= value <= _INT64_MAX
-    if depth >= _MAX_NATIVE_DEPTH:
-        return False
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str) or not key:
-                return False
-            if _RESERVED_FIELD_NAME.fullmatch(key):
-                return False
-            key_path_bytes = path_bytes + 1 + len(key.encode("utf-8"))
-            if key_path_bytes > _MAX_FIELD_PATH_BYTES:
-                return False
-            if not _is_native(item, depth + 1, key_path_bytes):
-                return False
-        return True
-    if isinstance(value, (list, tuple)):
-        return all(
-            not isinstance(item, (list, tuple))
-            and _is_native(item, depth + 1, path_bytes + 1)
-            for item in value
-        )
-    return False
-
-
-def _value_fields(value: Dict[str, Any]) -> Dict[str, Any]:
-    """The fields that store an item's value."""
-    if _is_native(value):
-        return {"value": value}
-    return {"value_json": json.dumps(value, ensure_ascii=False)}
-
-
-def _stored_value(data: Dict[str, Any]) -> Dict[str, Any]:
-    if "value_json" in data:
-        return cast(Dict[str, Any], json.loads(data["value_json"]))
-    return cast(Dict[str, Any], data.get("value") or {})
-
-
-def _item(snapshot: Any) -> Item:
-    data = snapshot.to_dict() or {}
-    # Firestore records when a document was created, and an overwrite keeps
-    # that time. `updated_at` is a server timestamp of the last put; it is
-    # rounded down to the millisecond, so on a new item it can fall just
-    # before the creation time.
-    created_at = snapshot.create_time
-    return Item(
-        value=_stored_value(data),
-        key=data["key"],
-        namespace=tuple(data["namespace"]),
-        created_at=created_at,
-        updated_at=max(data.get("updated_at") or snapshot.update_time, created_at),
-    )
-
-
-def _search_item(snapshot: Any, score: Optional[float]) -> SearchItem:
-    item = _item(snapshot)
-    return SearchItem(
-        namespace=item.namespace,
-        key=item.key,
-        value=item.value,
-        created_at=item.created_at,
-        updated_at=item.updated_at,
-        score=score,
-    )
-
-
-def _is_expired(data: Dict[str, Any], now: datetime) -> bool:
-    expires_at = data.get("expires_at")
-    return expires_at is not None and expires_at <= now
-
-
-# ---------------------------------------------------------------------------
-# Filters
-# ---------------------------------------------------------------------------
-
-
-def _check_filter(filter_: Optional[Dict[str, Any]]) -> None:
-    """Reject a filter with an operator that is not supported."""
-    for expected in (filter_ or {}).values():
-        _check_condition(expected)
-
-
-def _check_condition(expected: Any) -> None:
-    if not isinstance(expected, dict):
-        return
-    if any(str(key).startswith("$") for key in expected):
-        for name in expected:
-            if name not in _OPERATORS:
-                raise ValueError(f"Unsupported operator: {name}")
-        return
-    for nested in expected.values():
-        _check_condition(nested)
-
-
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _same(left: Any, right: Any) -> bool:
-    """Whether two JSON values are equal.
-
-    As in JSON, and unlike Python's `==`, `True` is not `1`.
-    """
-    if isinstance(left, bool) or isinstance(right, bool):
-        return left is right
-    if isinstance(left, dict) and isinstance(right, dict):
-        return left.keys() == right.keys() and all(
-            _same(left[key], right[key]) for key in left
-        )
-    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
-        return len(left) == len(right) and all(map(_same, left, right))
-    return bool(left == right)
-
-
-def _apply_operator(actual: Any, name: str, operand: Any) -> bool:
-    if name == "$eq":
-        return _same(actual, operand)
-    if name == "$ne":
-        return not _same(actual, operand)
-    # Order is only defined between two numbers or between two strings. A
-    # missing field, or a value of another type, matches no range.
-    comparable = (_is_number(actual) and _is_number(operand)) or (
-        isinstance(actual, str) and isinstance(operand, str)
-    )
-    return comparable and _RANGE_OPERATORS[name](actual, operand)
-
-
-def _matches_condition(actual: Any, expected: Any) -> bool:
-    """Compare one field of a value with a filter condition.
-
-    A plain condition is an equality test: a dict matches a dict that contains
-    it, a list matches a list of the same length item by item, and a missing
-    field equals `None`.
-    """
-    if isinstance(expected, dict):
-        if any(str(key).startswith("$") for key in expected):
-            return all(
-                _apply_operator(actual, name, operand)
-                for name, operand in expected.items()
-            )
-        return isinstance(actual, dict) and all(
-            _matches_condition(actual.get(key), nested)
-            for key, nested in expected.items()
-        )
-    if isinstance(expected, (list, tuple)):
-        return (
-            isinstance(actual, (list, tuple))
-            and len(actual) == len(expected)
-            and all(_matches_condition(a, e) for a, e in zip(actual, expected))
-        )
-    return _same(actual, expected)
-
-
-def _matches_filter(value: Dict[str, Any], filter_: Optional[Dict[str, Any]]) -> bool:
-    return all(
-        _matches_condition(value.get(key), expected)
-        for key, expected in (filter_ or {}).items()
-    )
-
-
-def _visible(snapshot: Any, op: SearchOp, now: datetime, omit_expired: bool) -> bool:
-    """Whether a stored item belongs in the results of a search."""
-    data = snapshot.to_dict() or {}
-    if omit_expired and _is_expired(data, now):
-        return False
-    return _matches_filter(_stored_value(data), op.filter)
-
-
-# ---------------------------------------------------------------------------
-# Namespace listing
-# ---------------------------------------------------------------------------
-
-
-def _matches_namespace(condition: MatchCondition, namespace: Tuple[str, ...]) -> bool:
-    """Whether a namespace starts (or ends) with a path; `*` is any one label."""
-    path = condition.path
-    if len(namespace) < len(path):
-        return False
-    if condition.match_type == "prefix":
-        pairs = zip(namespace, path)
-    elif condition.match_type == "suffix":
-        pairs = zip(reversed(namespace), reversed(path))
-    else:
-        raise ValueError(f"Unsupported match type: {condition.match_type}")
-    return all(wanted in ("*", label) for label, wanted in pairs)
-
-
-def _listing_range(conditions: Sequence[MatchCondition]) -> Tuple[str, str]:
-    """The smallest ID range that holds every namespace the conditions accept."""
-    longest: Tuple[str, ...] = ()
-    for condition in conditions:
-        if condition.match_type != "prefix":
-            continue
-        labels: List[str] = []
-        for label in condition.path:
-            if label == "*":
-                break
-            labels.append(label)
-        if len(labels) > len(longest):
-            longest = tuple(labels)
-    return _subtree_range(longest)
-
-
-class _NamespaceScan:
-    """Collects the distinct namespaces of items read in ID order.
-
-    Items of one namespace are next to each other in ID order, and so are the
-    namespaces that shorten to the same `max_depth` labels, so a namespace is
-    new exactly when it differs from the last one collected.
-    """
-
-    def __init__(self, op: ListNamespacesOp, now: datetime, omit_expired: bool) -> None:
-        self._conditions = op.match_conditions or ()
-        self._max_depth = op.max_depth
-        self._wanted = op.offset + op.limit
-        self._offset = op.offset
-        self._now = now
-        self._omit_expired = omit_expired
-        self._found: List[Tuple[str, ...]] = []
-        # Where the next page starts, and whether it starts after that ID.
-        self.start, self.end = _listing_range(self._conditions)
-        self.after_start = False
-
-    @property
-    def done(self) -> bool:
-        return len(self._found) >= self._wanted or self.start >= self.end
-
-    @property
-    def result(self) -> List[Tuple[str, ...]]:
-        return self._found[self._offset : self._wanted]
-
-    def _shortened(self, namespace: Tuple[str, ...]) -> Tuple[str, ...]:
-        return namespace if self._max_depth is None else namespace[: self._max_depth]
-
-    def add_page(self, page: Sequence[Any]) -> None:
-        """Take a page of items and move the start of the next page."""
-        counted = False
-        namespace: Tuple[str, ...] = ()
-        for snapshot in page:
-            data = snapshot.to_dict() or {}
-            namespace = tuple(data["namespace"])
-            counted = not (self._omit_expired and _is_expired(data, self._now))
-            if not counted:
-                continue
-            if not all(_matches_namespace(c, namespace) for c in self._conditions):
-                continue
-            shortened = self._shortened(namespace)
-            if not self._found or self._found[-1] != shortened:
-                self._found.append(shortened)
-
-        if len(page) < NAMESPACE_PAGE_SIZE:
-            # A page that is not full is the last one.
-            self.start = self.end
-            return
-        shortened = self._shortened(namespace)
-        if not counted:
-            # The last item has expired, but a later item of its namespace may
-            # not have: read on from the item after it.
-            self.start, self.after_start = page[-1].id, True
-        elif shortened != namespace and self._found and self._found[-1] == shortened:
-            # Everything else below the shortened namespace would repeat it.
-            self.start = _namespace_id(shortened) + _AFTER_SUBTREE
-            self.after_start = False
-        else:
-            # The other items of the last namespace would repeat it.
-            self.start = _namespace_id(namespace) + _AFTER_KEYS
-            self.after_start = False
-
-
-# ---------------------------------------------------------------------------
-# Vectors
-# ---------------------------------------------------------------------------
-
-
-class _Hit(NamedTuple):
-    """A stored vector returned by a nearest-neighbour query."""
-
-    item_id: str
-    version: str
-    distance: float
-
-
-def _hit(snapshot: Any) -> _Hit:
-    data = snapshot.to_dict() or {}
-    return _Hit(data["item"], data["version"], data[_DISTANCE_FIELD])
-
-
-def _rank(
-    hits: Sequence[_Hit],
-    snapshots: Dict[str, Any],
-    op: SearchOp,
-    now: datetime,
-    omit_expired: bool,
-) -> List[Tuple[Any, float]]:
-    """Turn nearest vectors into (item, score) pairs, best first.
-
-    An item is scored by its nearest vector. A vector is ignored when its item
-    is gone or has been written again since, which is how vectors left behind
-    by an overwrite or a delete stay out of the results.
-    """
-    ranked: List[Tuple[Any, float]] = []
-    seen = set()
-    for hit in hits:
-        snapshot = snapshots.get(hit.item_id)
-        if snapshot is None or not snapshot.exists or hit.item_id in seen:
-            continue
-        if (snapshot.to_dict() or {}).get("vector_version") != hit.version:
-            continue
-        seen.add(hit.item_id)
-        if _visible(snapshot, op, now, omit_expired):
-            ranked.append((snapshot, 1.0 - hit.distance))
-    return ranked
-
-
-def _neighbor_count(wanted: int) -> int:
-    return min(MAX_NEAREST_NEIGHBORS, max(wanted * _NEIGHBOR_FACTOR, _MIN_NEIGHBORS))
-
-
-def _nearest_query(
-    vectors: Any, namespace_prefix: Sequence[str], embedding: Sequence[float], k: int
-) -> Any:
-    start, end = _subtree_range(namespace_prefix)
-    in_subtree = vectors.where(filter=FieldFilter("namespace_path", ">=", start)).where(
-        filter=FieldFilter("namespace_path", "<", end)
-    )
-    return in_subtree.find_nearest(
-        vector_field="embedding",
-        query_vector=Vector(embedding),
-        limit=k,
-        distance_measure=DistanceMeasure.COSINE,
-        distance_result_field=_DISTANCE_FIELD,
-    )
-
-
-def _texts_to_embed(
-    op: PutOp, default_fields: Sequence[Tuple[str, Any]]
-) -> List[Tuple[str, str]]:
-    """The (field, text) pairs of a value that get a vector each."""
-    if op.value is None or op.index is False:
-        return []
-    fields = (
-        default_fields
-        if op.index is None
-        else [(path, _tokenized(path)) for path in op.index]
-    )
-    texts: List[Tuple[str, str]] = []
-    for path, tokens in fields:
-        found = get_text_at_path(op.value, tokens)
-        if len(found) == 1:
-            texts.append((path, found[0]))
-        else:
-            texts.extend((f"{path}.{i}", text) for i, text in enumerate(found))
-    return texts
-
-
-def _tokenized(path: str) -> Any:
-    return path if path == "$" else tokenize_path(path)
-
-
-# ---------------------------------------------------------------------------
-# Writes
-# ---------------------------------------------------------------------------
-
-
-class _PendingPut(NamedTuple):
-    """A put or delete, with the texts whose vectors it stores."""
-
-    op: PutOp
-    item_id: str
-    texts: List[Tuple[str, str]]
-
-
-def _refresh_writes(snapshot: Any, vectors: Any, now: datetime) -> List[_WriteOp]:
-    """Writes that push back the expiry of an item that was just read."""
-    data = snapshot.to_dict() or {}
-    expires_at = {"expires_at": now + timedelta(minutes=data["ttl_minutes"])}
-    writes: List[_WriteOp] = [("update", snapshot.reference, expires_at)]
-    for index in range(data.get("vector_count", 0)):
-        ref = vectors.document(_vector_id(snapshot.id, index))
-        writes.append(("update", ref, expires_at))
-    return writes
-
-
-def _existing_refreshes(
-    groups: Sequence[List[_WriteOp]], existing: Set[str]
-) -> List[List[_WriteOp]]:
-    """Drop the refresh writes whose document is gone.
-
-    `existing` holds the paths of the documents that are still there. The
-    first write of a group is the one of the item; when the item is gone, so
-    is the group.
-    """
-    return [
-        [write for write in group if write[1].path in existing]
-        for group in groups
-        if group[0][1].path in existing
-    ]
-
-
-def _delete_if_unchanged(firestore_client: Any, snapshots: Sequence[Any]) -> Any:
-    """A batch that deletes documents unless they were written since read."""
-    batch = firestore_client.batch()
-    for snapshot in snapshots:
-        unchanged = firestore_client.write_option(last_update_time=snapshot.update_time)
-        batch.delete(snapshot.reference, option=unchanged)
-    return batch
-
-
-def _unchanged(snapshots: Sequence[Any], update_times: Dict[str, Any]) -> List[Any]:
-    """The snapshots of the documents that are still as they were read.
-
-    `update_times` maps the path of each document that exists to the time it
-    was last written.
-    """
-    return [
-        snapshot
-        for snapshot in snapshots
-        if update_times.get(snapshot.reference.path) == snapshot.update_time
-    ]
 
 
 class FirestoreStore(BaseStore):

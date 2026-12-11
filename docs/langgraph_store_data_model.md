@@ -117,7 +117,9 @@ items under the prefix.
 - A plain value is an equality test. A map matches a map that contains it, a
   list matches a list of the same length item by item, and a missing field
   equals `None`.
-- `$eq` and `$ne` compare with `==` and `!=`. `$ne` matches a missing field.
+- `$eq` and `$ne` compare whole values. `$ne` matches a missing field.
+- Values are equal the way JSON values are: `1` equals `1.0`, and `true` is
+  not `1`.
 - `$gt`, `$gte`, `$lt` and `$lte` compare a number with a number or a string
   with a string. A missing field, or a value of another type, matches no range.
 - Any other operator raises `ValueError`.

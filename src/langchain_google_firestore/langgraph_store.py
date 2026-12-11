@@ -332,11 +332,27 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _same(left: Any, right: Any) -> bool:
+    """Whether two JSON values are equal.
+
+    As in JSON, and unlike Python's `==`, `True` is not `1`.
+    """
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _same(left[key], right[key]) for key in left
+        )
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(map(_same, left, right))
+    return bool(left == right)
+
+
 def _apply_operator(actual: Any, name: str, operand: Any) -> bool:
     if name == "$eq":
-        return bool(actual == operand)
+        return _same(actual, operand)
     if name == "$ne":
-        return bool(actual != operand)
+        return not _same(actual, operand)
     # Order is only defined between two numbers or between two strings. A
     # missing field, or a value of another type, matches no range.
     comparable = (_is_number(actual) and _is_number(operand)) or (
@@ -368,7 +384,7 @@ def _matches_condition(actual: Any, expected: Any) -> bool:
             and len(actual) == len(expected)
             and all(_matches_condition(a, e) for a, e in zip(actual, expected))
         )
-    return bool(actual == expected)
+    return _same(actual, expected)
 
 
 def _matches_filter(value: Dict[str, Any], filter_: Optional[Dict[str, Any]]) -> bool:

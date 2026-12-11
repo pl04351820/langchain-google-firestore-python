@@ -457,7 +457,7 @@ _FILTERED: Dict[str, Dict[str, Any]] = {
         "flag": None,
     },
     "c": {"kind": "task", "score": "9", "title": "cherry", "done": True},
-    "d": {"kind": "task"},
+    "d": {"kind": "task", "count": 1, "flags": [True, 0]},
 }
 
 
@@ -490,6 +490,26 @@ _FILTERED: Dict[str, Dict[str, Any]] = {
         ({"title": {"$gt": "apple"}}, "bc"),
         ({"title": {"$lte": "banana"}}, "ab"),
         ({"done": {"$gte": True}}, ""),
+        # As in JSON, true is not 1 and false is not 0.
+        ({"done": True}, "c"),
+        ({"done": 1}, ""),
+        ({"done": {"$eq": 1}}, ""),
+        ({"done": {"$ne": 1}}, "abcd"),
+        ({"count": 1}, "d"),
+        ({"count": 1.0}, "d"),
+        ({"count": True}, ""),
+        ({"count": {"$eq": True}}, ""),
+        ({"count": {"$ne": True}}, "abcd"),
+        ({"flags": [True, 0]}, "d"),
+        ({"flags": [1, False]}, ""),
+        ({"flags": {"$eq": [True, 0]}}, "d"),
+        ({"flags": {"$eq": [1, 0]}}, ""),
+        ({"flags": {"$eq": [True]}}, ""),
+        # `$eq` compares whole values, where a plain map asks for a subset.
+        ({"meta": {"$eq": {"lang": "fr"}}}, "b"),
+        ({"meta": {"$eq": {"lang": "en"}}}, ""),
+        ({"meta": {"$eq": {"lang": "en", "len": 5.0}}}, "a"),
+        ({"meta": {"$ne": {"lang": "fr"}}}, "acd"),
     ],
 )
 def test_search_filter(

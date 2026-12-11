@@ -174,6 +174,9 @@ Pass ``index=`` to search by meaning. Firestore then needs a vector index on the
     )
     store.search(("memories", "user-1"), query="what does the user eat?")
 
+Like the checkpointer, a store that creates its own clients closes them with
+``close()`` / ``aclose()``, or at the end of a ``with`` / ``async with`` block.
+
 See the `LangGraph Store Data Model`_ guide for the documents it writes, the
 index and TTL policy to create, and how it differs from other stores.
 

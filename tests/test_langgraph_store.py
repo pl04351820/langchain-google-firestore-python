@@ -25,6 +25,7 @@ import hashlib
 import json
 import sys
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import patch
 
@@ -1399,6 +1400,72 @@ def test_default_clients_are_created_on_first_use() -> None:
         assert store.async_client is async_client
         assert store.async_client is async_client
         aio.assert_called_once_with(USER_AGENT, None)
+
+
+def test_close_closes_only_the_clients_the_store_created() -> None:
+    own_sync, own_async = FakeClient(), FakeAsyncClient()
+    store = FirestoreStore(
+        client=own_sync, async_client=own_async  # type: ignore[arg-type]
+    )
+    with store:
+        pass
+    asyncio.run(store.aclose())
+    assert not own_sync._transport.closed
+    assert not own_async._transport.closed
+    assert store.client is own_sync
+
+    module = "langchain_google_firestore.langgraph_store"
+    with (
+        patch(f"{module}.client_with_user_agent", side_effect=lambda *_: FakeClient()),
+        patch(
+            f"{module}.async_client_with_user_agent",
+            side_effect=lambda *_: FakeAsyncClient(),
+        ),
+    ):
+        store = FirestoreStore()
+        with store as entered:
+            first = store.client
+        assert entered is store
+        assert first._transport.closed  # type: ignore[attr-defined]
+        # The store stays usable, with a new client.
+        assert store.client is not first
+
+        async def use() -> Tuple[Any, Any]:
+            async with store as entered:
+                assert entered is store
+                return store.client, store.async_client
+
+        sync_client, async_client = asyncio.run(use())
+        assert sync_client._transport.closed
+        assert async_client._transport.closed
+        assert store.async_client is not async_client
+
+    # A client that has made no call has no channel to close yet.
+    unused = SimpleNamespace()
+    with (
+        patch(f"{module}.client_with_user_agent", return_value=unused),
+        patch(f"{module}.async_client_with_user_agent", return_value=unused),
+    ):
+        store = FirestoreStore()
+        assert store.client is unused and store.async_client is unused
+        asyncio.run(store.aclose())
+        assert store._client is None and store._async_client is None
+
+
+def test_slashes_around_the_collection_name_are_ignored() -> None:
+    backend = FakeFirestore()
+    plain = FirestoreStore(
+        "Custom", client=FakeClient(backend), index=letter_index()  # type: ignore[arg-type]
+    )
+    slashed = FirestoreStore(
+        "/Custom/", client=FakeClient(backend), index=letter_index()  # type: ignore[arg-type]
+    )
+    assert slashed.collection_name == "Custom"
+    assert slashed.vector_collection_name == "CustomVectors"
+    plain.put(("n",), "k", {"text": "aaa"})
+    assert _keys(slashed.search(("n",), query="aaa")) == ["k"]
+    slashed.delete(("n",), "k")
+    assert not backend.docs
 
 
 def test_store_is_importable_from_the_package() -> None:

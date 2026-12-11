@@ -227,6 +227,20 @@ and a query does not find it by their texts until it is put again.
 - Both: each kind of method uses its own client.
 - Neither: default clients are created on first use.
 
+`close()` closes the synchronous client and `aclose()` both clients, but only
+the ones the store created itself; leaving a `with` or `async with` block on
+the store does the same. A client passed to the constructor is never closed.
+A store that has been closed creates a new client when it is used again.
+
+An asynchronous client is tied to the event loop it makes its first call on.
+A store that creates its own client can serve several `asyncio.run()` calls
+if each of them uses it inside `async with store:`, which closes the client
+when the run ends. A store that was given an `async_client` cannot: create one
+store, with a new client, per run.
+
+A `collection` may be a path such as `tenants/acme/store`. Slashes at either
+end are ignored.
+
 ## Costs to know about
 
 - A filtered search reads every item under the prefix until enough pass.

@@ -69,6 +69,7 @@ from .langgraph_checkpoint_utils import (
     WRITE_BATCH_SIZE,
     _AsyncBatchWriter,
     _BatchWriter,
+    _grpc_transport,
 )
 from .version import __version__
 
@@ -695,6 +696,13 @@ class FirestoreStore(BaseStore):
             background thread is started.
 
     If neither client is given, default clients are created on first use.
+    `close` and `aclose` close the clients created that way, and so does
+    leaving a `with` or `async with` block on the store. A client passed to the
+    constructor is never closed.
+
+    An asynchronous client belongs to the event loop it makes its first call
+    on. To use the store in more than one `asyncio.run()`, let it create its
+    client and wrap each run in `async with store:`.
     """
 
     supports_ttl = True
@@ -708,8 +716,8 @@ class FirestoreStore(BaseStore):
         index: Optional[IndexConfig] = None,
         ttl: Optional[TTLConfig] = None,
     ) -> None:
-        self.collection_name = collection
-        self.vector_collection_name = collection + VECTOR_COLLECTION_SUFFIX
+        self.collection_name = collection.strip("/")
+        self.vector_collection_name = self.collection_name + VECTOR_COLLECTION_SUFFIX
         self.ttl_config = ttl
         self._omit_expired = bool((ttl or {}).get("omit_expired", False))
 
@@ -763,6 +771,38 @@ class FirestoreStore(BaseStore):
                 )
             self._async_client = async_client_with_user_agent(USER_AGENT, None)
         return self._async_client
+
+    def close(self) -> None:
+        """Close the synchronous client, if this store created it.
+
+        The store stays usable: it creates a new client when it needs one.
+        """
+        if self._client is not None and not self._has_sync_client:
+            client, self._client = self._client, None
+            transport = _grpc_transport(client)
+            if transport is not None:
+                transport.close()
+
+    async def aclose(self) -> None:
+        """Close the clients that this store created; see `close`."""
+        if self._async_client is not None and not self._has_async_client:
+            async_client, self._async_client = self._async_client, None
+            transport = _grpc_transport(async_client)
+            if transport is not None:
+                await transport.close()
+        self.close()
+
+    def __enter__(self) -> FirestoreStore:
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+    async def __aenter__(self) -> FirestoreStore:
+        return self
+
+    async def __aexit__(self, *exc_info: Any) -> None:
+        await self.aclose()
 
     # ------------------------------------------------------------------
     # Shared by the synchronous and asynchronous paths

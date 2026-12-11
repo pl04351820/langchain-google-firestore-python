@@ -416,6 +416,32 @@ def test_metadata_that_cannot_fit_is_rejected(api: _Api) -> None:
     assert not api.store.docs
 
 
+def test_sizes_count_every_field_in_utf8_bytes(api: _Api) -> None:
+    # 60,000 characters that take 180,000 bytes.
+    wide = "\u9891" * 60_000
+    payload = b"x" * 890_000
+
+    # Next to such a namespace or channel name, the payload no longer fits in
+    # the same document.
+    stored = api.put(_config("t1", wide), _checkpoint("cp-1", {"blob": payload}))
+    api.put_writes(stored, [(wide, payload)], "task-1")
+    assert all(
+        document_size(path, data) <= MAX_DOCUMENT_BYTES
+        for path, data in api.store.docs.items()
+    )
+    loaded = api.must_get(stored)
+    assert loaded.checkpoint["channel_values"] == {"blob": payload}
+    assert loaded.pending_writes == [("task-1", wide, payload)]
+
+    # 120 writes of about 90,000 bytes each, in a third as many characters,
+    # are more than one request may carry.
+    many = [("\u9891" * 30_000 + str(i), i) for i in range(120)]
+    api.store.reset_counters()
+    api.put_writes(stored, many, "task-2")
+    assert api.store.commits == 2
+    assert len(api.must_get(stored).pending_writes or []) == 121
+
+
 def test_thread_id_is_stored_as_a_string(api: _Api) -> None:
     thread_id = uuid.uuid4()
     config: RunnableConfig = {

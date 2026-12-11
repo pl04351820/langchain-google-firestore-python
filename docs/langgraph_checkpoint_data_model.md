@@ -51,9 +51,11 @@ LangGraph's special channels use the fixed negative indexes from
 
 ## Values larger than one document
 
-Firestore limits a document to 1 MiB. When a serialized checkpoint (together
-with its metadata) or a pending write value is larger than 900,000 bytes, the
-bytes are split into `langgraph_chunks` documents of at most 900,000 bytes:
+Firestore limits a document to 1 MiB. The saver counts a document the way
+Firestore does: its name, its field names and every value, with strings in
+UTF-8 bytes. When a checkpoint document or a pending write document would be
+larger than 900,000 bytes with its payload inline, the payload is split into
+`langgraph_chunks` documents of at most 900,000 bytes:
 
 - checkpoint payload: `cp_000000`, `cp_000001`, ...
 - pending write value: `{write document id}_000000`, ...
@@ -61,14 +63,15 @@ bytes are split into `langgraph_chunks` documents of at most 900,000 bytes:
 `chunk_count` on the owning document says how many chunks to read. A missing
 chunk raises `RuntimeError` on read instead of returning partial state.
 
-Writes are sent in batches of at most 500 documents and about 8 MB, in order,
-and the checkpoint document is always the last one. A checkpoint that needs
+Writes are sent in batches of at most 500 documents and about 8 MB by the same
+count, in order, and the checkpoint document is always the last one. A
+checkpoint that needs
 several batches is not visible until the last batch commits. If a `put` fails
 part way, the chunks already written stay behind without a checkpoint
 document; `delete_thread` removes them.
 
-Checkpoint metadata is not chunked. Metadata over 900,000 bytes is rejected
-with `ValueError`.
+Checkpoint metadata is not chunked. A checkpoint whose metadata and IDs alone
+take more than 900,000 bytes is rejected with `ValueError`.
 
 ## Document IDs
 

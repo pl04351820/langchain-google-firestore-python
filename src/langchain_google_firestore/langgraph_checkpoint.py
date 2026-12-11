@@ -69,8 +69,11 @@ LIST_PAGE_SIZE = 20
 FILTER_SCAN_PAGE_SIZE = 100
 PRUNE_STRATEGIES = ("keep_latest", "delete")
 
-# Firestore rejects documents over 1 MiB and API requests over 10 MiB. The
-# limits below leave room for document names and the small bookkeeping fields.
+# Firestore rejects documents over 1 MiB and API requests over 10 MiB. A value
+# is stored inline while its whole document, as `_document_bytes` counts it,
+# stays within _MAX_INLINE_BYTES; a larger value is split into chunks of
+# _CHUNK_BYTES. The distance to Firestore's limits covers what the count
+# leaves out: the database part of a document name and the request framing.
 _MAX_INLINE_BYTES = 900_000
 _CHUNK_BYTES = 900_000
 _MAX_BATCH_BYTES = 8_000_000
@@ -150,13 +153,21 @@ def _join_chunks(refs: Sequence[Any], chunk_data: Dict[str, bytes], what: str) -
     return b"".join(parts)
 
 
-def _op_bytes(data: Optional[Dict[str, Any]]) -> int:
-    """Rough request size of one write, used to keep batches under the limit."""
-    size = 512
-    if data:
-        for value in data.values():
-            if isinstance(value, (bytes, str)):
-                size += len(value)
+def _document_bytes(ref: Any, data: Optional[Dict[str, Any]]) -> int:
+    """Size of a document the way Firestore counts it.
+
+    That is its name, its field names and its values, with strings in UTF-8
+    bytes. A delete has no data and counts as the name alone.
+    """
+    size = len(ref.path.encode("utf-8")) + 49
+    for name, value in (data or {}).items():
+        size += len(name.encode("utf-8")) + 1
+        if isinstance(value, bytes):
+            size += len(value)
+        elif isinstance(value, str):
+            size += len(value.encode("utf-8")) + 1
+        else:
+            size += 8
     return size
 
 
@@ -213,7 +224,7 @@ class _BatchWriter:
         self._bytes = 0
 
     def add(self, kind: str, ref: Any, data: Optional[Dict[str, Any]] = None) -> None:
-        size = _op_bytes(data)
+        size = _document_bytes(ref, data)
         if self._ops and (
             len(self._ops) >= WRITE_BATCH_SIZE or self._bytes + size > _MAX_BATCH_BYTES
         ):
@@ -242,7 +253,7 @@ class _AsyncBatchWriter:
     async def add(
         self, kind: str, ref: Any, data: Optional[Dict[str, Any]] = None
     ) -> None:
-        size = _op_bytes(data)
+        size = _document_bytes(ref, data)
         if self._ops and (
             len(self._ops) >= WRITE_BATCH_SIZE or self._bytes + size > _MAX_BATCH_BYTES
         ):
@@ -719,11 +730,6 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         checkpoint_type, payload = self.serde.dumps_typed(checkpoint)
         checkpoint_metadata = get_checkpoint_metadata(config, metadata)
         metadata_type, metadata_data = self.serde.dumps_typed(checkpoint_metadata)
-        if len(metadata_data) > _MAX_INLINE_BYTES:
-            raise ValueError(
-                f"Checkpoint metadata is {len(metadata_data)} bytes, which does "
-                f"not fit in a Firestore document (limit {_MAX_INLINE_BYTES})."
-            )
 
         cp_ref = self._checkpoints(firestore_client, thread_id, checkpoint_ns).document(
             _encode_doc_id(checkpoint_id)
@@ -735,16 +741,24 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
             "parent_checkpoint_id": parent_checkpoint_id,
             "checkpoint_type": checkpoint_type,
             "checkpoint_size": len(payload),
+            "chunk_count": 0,
             "metadata_type": metadata_type,
             "metadata_data": metadata_data,
         }
         run_id = cast(Dict[str, Any], checkpoint_metadata).get("run_id")
         if run_id is not None:
             document["run_id"] = str(run_id)
+        size = _document_bytes(cp_ref, document)
+        if size > _MAX_INLINE_BYTES:
+            raise ValueError(
+                f"Checkpoint metadata and IDs take {size} bytes, which do not "
+                f"fit in a Firestore document (limit {_MAX_INLINE_BYTES})."
+            )
+
         ops: List[_Op] = []
-        if len(payload) + len(metadata_data) <= _MAX_INLINE_BYTES:
-            document["checkpoint_data"] = payload
-            document["chunk_count"] = 0
+        inline = {**document, "checkpoint_data": payload}
+        if _document_bytes(cp_ref, inline) <= _MAX_INLINE_BYTES:
+            document = inline
         else:
             chunks = _split_chunks(payload)
             document["chunk_count"] = len(chunks)
@@ -783,6 +797,7 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
             write_idx = WRITES_IDX_MAP.get(channel, idx)
             value_type, value_data = self.serde.dumps_typed(value)
             write_doc_id = _encode_write_id(task_id, write_idx)
+            write_ref = writes_col.document(write_doc_id)
             document: Dict[str, Any] = {
                 "task_id": task_id,
                 "idx": write_idx,
@@ -790,11 +805,12 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                 "task_path": task_path,
                 "value_type": value_type,
                 "value_size": len(value_data),
+                "chunk_count": 0,
             }
             chunk_docs: List[Tuple[Any, Dict[str, Any]]] = []
-            if len(value_data) <= _MAX_INLINE_BYTES:
-                document["value_data"] = value_data
-                document["chunk_count"] = 0
+            inline = {**document, "value_data": value_data}
+            if _document_bytes(write_ref, inline) <= _MAX_INLINE_BYTES:
+                document = inline
             else:
                 chunks = _split_chunks(value_data)
                 document["chunk_count"] = len(chunks)
@@ -802,14 +818,7 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                 chunk_docs = [
                     (ref, {"data": chunk}) for ref, chunk in zip(refs, chunks)
                 ]
-            entries.append(
-                (
-                    write_idx >= 0,
-                    writes_col.document(write_doc_id),
-                    document,
-                    chunk_docs,
-                )
-            )
+            entries.append((write_idx >= 0, write_ref, document, chunk_docs))
         return entries
 
     def get_next_version(self, current: Optional[str], channel: None) -> str:

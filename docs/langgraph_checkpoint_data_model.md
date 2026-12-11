@@ -122,13 +122,13 @@ methods pick the wrong checkpoints.
 | Method | Calls |
 |---|---|
 | `put` | One commit: the chunk documents, if any, then the checkpoint document. More commits only when the payload is over about 8 MB. |
-| `put_writes` | One commit. Regular writes use `create`, so a write that already exists is kept. If the commit is rejected because a write exists, one batch get finds which ones, and one more commit creates the rest; this repeats if another writer stores one of them in between. A regular write over about 900 KB costs that batch get up front, before its chunks are sent. Writes to the special channels are replaced. |
+| `put_writes` | One commit. Regular writes use `create`, so a write that already exists is kept. If the commit is rejected because a write exists, one batch get finds which ones, and one more commit creates the rest; this repeats if another writer stores one of them in between. A regular write over about 900 KB costs that batch get up front, before its chunks are sent. Writes to the special channels are replaced; they are sent last, so a commit that is sent again never replaces one twice. |
 | `get_tuple` with a checkpoint ID | One document get and one query on `langgraph_writes`. One batch get more for each of the checkpoint and its writes when they are chunked. |
 | `get_tuple` without an ID | Same, with a query (`checkpoint_id` descending, limit 1) instead of the get. |
 | `list` | Queries ordered by `checkpoint_id` descending, 20 checkpoints per page, plus one `langgraph_writes` query per checkpoint returned. `before` and `limit` are applied by the query. |
 | `list` with `filter` | Metadata is opaque, so the filter runs on the client: a metadata-only scan of the namespace, 100 checkpoints per page, then batch gets of the matches, at most 20 at a time. |
 | `delete_thread` | Lists the namespaces, then per namespace a key-only query for its checkpoints and, per checkpoint, key-only queries for its chunks and writes. Deletes are batched. |
-| `copy_thread` | Lists the namespaces, pages through each one's checkpoints, and reads each checkpoint's chunks and writes. Writes are batched, each checkpoint document after its parts. |
+| `copy_thread` | Lists the namespaces, pages through each one's checkpoints, and reads each checkpoint's writes, then its chunks. Writes are batched, each checkpoint document after its parts. A write stored in the source while it is copied may be left out. |
 | `prune` with `"keep_latest"` | Lists the namespaces and reads the latest checkpoint of each. Then, per namespace it keeps, one query for the IDs of the older checkpoints and, per checkpoint deleted, key-only queries for its chunks and writes. Deletes are batched. |
 | `prune` with `"delete"` | Same as `delete_thread`, once per thread. |
 | `delete_for_runs` | One collection group query on `run_id` per 30 run IDs. Then, per namespace that has a match, one query for the parent and metadata of the checkpoints stored after the oldest match, and per checkpoint deleted, key-only queries for its chunks and writes. Deletes are batched. |
@@ -145,11 +145,11 @@ before it. It follows the official Postgres checkpointer:
 
 - The kept checkpoint is left with no parent.
 - Each call of a subgraph has its own namespace (`node:task_id`). That
-  namespace is deleted together with the root graph checkpoint the call
-  started from. A call that started from the latest root checkpoint may still
-  be running, for example waiting on an interrupt, so it keeps its latest
-  checkpoint. A subgraph compiled with `checkpointer=True` has no task ID in
-  its namespace and also keeps its latest checkpoint.
+  namespace is deleted once the root graph has a later checkpoint than the
+  one the call started from. A call that started from the latest root
+  checkpoint may still be running, for example waiting on an interrupt, so it
+  keeps its latest checkpoint. A subgraph compiled with `checkpointer=True`
+  has no task ID in its namespace and also keeps its latest checkpoint.
 - Only checkpoints older than the one read as latest are deleted, so a run
   that appends to the thread during the prune loses nothing.
 - A thread that uses a `DeltaChannel` is refused with `NotImplementedError`,
@@ -165,13 +165,17 @@ with no parent. The call is refused with `NotImplementedError`, and deletes
 nothing, when a later checkpoint that stays rebuilds a `DeltaChannel` value
 from older checkpoints. Deleting the latest runs of a thread is never refused.
 
-Neither method is a transaction. A checkpoint is deleted parts first: its
-chunks and pending writes, then its document, in as many commits as that
-takes. The document is how a later call finds the checkpoint, so a call that
-stops part way can be run again and finishes the job. Until then the
-checkpoint is still listed with some of its parts missing: reading it raises
-`RuntimeError` when chunks are gone, and returns fewer pending writes when
-only writes are gone.
+Neither method is a transaction, but a checkpoint is deleted in one commit:
+its chunks, its pending writes and its document together. A call that stops
+part way leaves whole checkpoints behind, and can be run again to finish the
+job. `delete_for_runs` deletes the newest checkpoint of a run first, so that
+none is left with a deleted parent.
+
+Only a checkpoint with 500 parts or more takes several commits. It is deleted
+parts first, because the document is how a later call finds the checkpoint.
+Until the job is finished it is still listed with some of its parts missing:
+reading it raises `RuntimeError` when chunks are gone, and returns fewer
+pending writes when only writes are gone.
 
 Run one of `prune`, `delete_for_runs` and `delete_thread` on a thread at a
 time. The first two clear `parent_checkpoint_id` with an update, and Firestore
@@ -179,6 +183,11 @@ rejects an update of a document that another call has deleted in the
 meantime. The call then stops with `NotFound` and can be run again. The update
 is deliberate: a merge would bring the deleted checkpoint back as a document
 with that one field.
+
+`prune` can run while a graph writes to the thread. `delete_for_runs` should
+not: it reads which checkpoints come after the ones it deletes, and does not
+see one that is stored after that. Such a checkpoint can be left with a
+deleted parent, or without the checkpoints it rebuilds a `DeltaChannel` from.
 
 ## Indexes
 

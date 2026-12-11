@@ -38,7 +38,6 @@ from .common import async_client_with_user_agent, client_with_user_agent
 from .langgraph_checkpoint_utils import (
     _CHECKPOINT_CHUNKS,
     _CREATE_REJECTED,
-    _MAX_INLINE_BYTES,
     CHECKPOINTS_COLLECTION,
     CHUNKS_COLLECTION,
     LIST_PAGE_SIZE,
@@ -49,18 +48,17 @@ from .langgraph_checkpoint_utils import (
     _AsyncBatchWriter,
     _BatchWriter,
     _build_checkpoint_tuple,
-    _checkpoint_ids,
     _checkpoint_page_query,
-    _chunk_docs,
+    _copy_of,
     _decode_pending_writes,
-    _document_bytes,
     _encode_doc_id,
     _encode_write_id,
+    _existing_in_order,
     _finished_subgraph_calls,
-    _full_matches,
     _grpc_transport,
     _Head,
     _head,
+    _inline_or_chunks,
     _join_chunks,
     _keys_only,
     _later_checkpoints_query,
@@ -73,6 +71,7 @@ from .langgraph_checkpoint_utils import (
     _prune_thread_ids,
     _refuse_blocked_run_deletions,
     _refuse_delta_threads,
+    _refuse_oversized,
     _run_id_list,
     _run_queries,
     _RunDeletion,
@@ -198,12 +197,14 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
 
     async def aclose(self) -> None:
         """Close the clients that this saver created; see `close`."""
-        if self._async_client is not None and not self._has_async_client:
-            async_client, self._async_client = self._async_client, None
-            transport = _grpc_transport(async_client)
-            if transport is not None:
-                await transport.close()
-        self.close()
+        try:
+            if self._async_client is not None and not self._has_async_client:
+                async_client, self._async_client = self._async_client, None
+                transport = _grpc_transport(async_client)
+                if transport is not None:
+                    await transport.close()
+        finally:
+            self.close()
 
     def __enter__(self) -> FirestoreCheckpointSaver:
         return self
@@ -274,22 +275,11 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         run_id = cast(Dict[str, Any], checkpoint_metadata).get("run_id")
         if run_id is not None:
             document["run_id"] = str(run_id)
-        size = _document_bytes(cp_ref, document)
-        if size > _MAX_INLINE_BYTES:
-            raise ValueError(
-                f"Checkpoint metadata and IDs take {size} bytes, which do not "
-                f"fit in a Firestore document (limit {_MAX_INLINE_BYTES})."
-            )
-
-        ops: List[_Op] = []
-        inline = {**document, "checkpoint_data": payload}
-        if _document_bytes(cp_ref, inline) <= _MAX_INLINE_BYTES:
-            document = inline
-        else:
-            sha256, chunk_docs = _chunk_docs(cp_ref, _CHECKPOINT_CHUNKS, payload)
-            document["chunk_count"] = len(chunk_docs)
-            document["chunk_sha256"] = sha256
-            ops.extend(("set", ref, chunk) for ref, chunk in chunk_docs)
+        _refuse_oversized(cp_ref, document, "Checkpoint metadata and IDs")
+        document, chunk_docs = _inline_or_chunks(
+            cp_ref, cp_ref, _CHECKPOINT_CHUNKS, document, "checkpoint_data", payload
+        )
+        ops: List[_Op] = [("set", ref, chunk) for ref, chunk in chunk_docs]
         ops.append(("set", cp_ref, document))
 
         stored_config: RunnableConfig = {
@@ -333,14 +323,18 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                 "value_size": len(value_data),
                 "chunk_count": 0,
             }
-            chunk_docs: List[Tuple[Any, Dict[str, Any]]] = []
-            inline = {**document, "value_data": value_data}
-            if _document_bytes(write_ref, inline) <= _MAX_INLINE_BYTES:
-                document = inline
-            else:
-                sha256, chunk_docs = _chunk_docs(cp_ref, write_doc_id, value_data)
-                document["chunk_count"] = len(chunk_docs)
-                document["chunk_sha256"] = sha256
+            _refuse_oversized(
+                write_ref, document, f"The channel and IDs of pending write {idx}"
+            )
+            # A bytearray is serialized as itself, and Firestore takes bytes.
+            document, chunk_docs = _inline_or_chunks(
+                cp_ref,
+                write_ref,
+                write_doc_id,
+                document,
+                "value_data",
+                bytes(value_data),
+            )
             entries.append((write_idx >= 0, write_ref, document, chunk_docs))
         return entries
 
@@ -371,8 +365,6 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
 
     def _stored_ids_sync(self, refs: Sequence[Any]) -> Set[str]:
         """IDs of the documents among `refs` that exist."""
-        if not refs:
-            return set()
         return {snap.id for snap in self.client.get_all(refs) if snap.exists}
 
     def _payload_sync(self, snapshot: Any) -> bytes:
@@ -493,8 +485,13 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                     count = _page_size(None, remaining)
                     group, matches = matches[:count], matches[count:]
                     if scanned:
+                        # What is returned is as it is now: a checkpoint
+                        # written again since the scan may no longer match.
                         refs = [snapshot.reference for snapshot, _ in group]
-                        group = _full_matches(group, list(self.client.get_all(refs)))
+                        found = list(self.client.get_all(refs))
+                        group = _accepted(
+                            self.serde, _existing_in_order(refs, found), None, filter
+                        )
                     for snapshot, metadata in group:
                         yield self._load_tuple_sync(snapshot, metadata)
                         if remaining is not None:
@@ -544,13 +541,17 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         # before sending it.
         stored = self._stored_ids_sync(once_refs) if chunked else set()
         while True:
+            regular, special = _pending_write_ops(entries, stored)
             writer = _BatchWriter(self.client)
             try:
-                for kind, ref, data in _pending_write_ops(entries, stored):
+                for kind, ref, data in regular + special:
                     writer.add(kind, ref, data)
                 writer.flush()
                 return
             except _CREATE_REJECTED:
+                # With every create committed, no create was rejected.
+                if writer.committed >= len(regular):
+                    raise
                 # Keep the writes that were stored before and store the rest.
                 found = self._stored_ids_sync(once_refs)
                 if found <= stored:
@@ -558,11 +559,17 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                 stored |= found
 
     def _delete_checkpoint_sync(self, writer: _BatchWriter, cp_ref: Any) -> None:
-        """Queue the deletion of a checkpoint's parts, then of its document."""
-        for name in (CHUNKS_COLLECTION, WRITES_COLLECTION):
-            for part in list(_keys_only(cp_ref.collection(name)).stream()):
-                writer.add("delete", part.reference)
-        writer.add("delete", cp_ref)
+        """Queue the deletion of a checkpoint: its parts, then its document.
+
+        They go in one commit when they fit in one, which leaves no checkpoint
+        without its parts if the deletion stops there.
+        """
+        ops: List[_Op] = [
+            ("delete", part.reference, None)
+            for name in (CHUNKS_COLLECTION, WRITES_COLLECTION)
+            for part in _keys_only(cp_ref.collection(name)).stream()
+        ]
+        writer.add_group([*ops, ("delete", cp_ref, None)])
 
     def _delete_namespace_sync(self, writer: _BatchWriter, checkpoints: Any) -> None:
         """Delete every checkpoint of a namespace, stored or half-stored."""
@@ -605,13 +612,15 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
             source_checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
             for snapshot in self._iter_checkpoints_sync(source_checkpoints):
                 target_cp = target_checkpoints.document(snapshot.id)
-                for name in (CHUNKS_COLLECTION, WRITES_COLLECTION):
-                    for part in snapshot.reference.collection(name).stream():
-                        writer.add(
-                            "set",
-                            target_cp.collection(name).document(part.id),
-                            dict(part.to_dict() or {}),
-                        )
+                source_cp = snapshot.reference
+                # The writes are read before the chunks. A write is stored
+                # after its chunks, so the chunks of every write read here
+                # are there to be read next.
+                writes = list(source_cp.collection(WRITES_COLLECTION).stream())
+                for part in source_cp.collection(CHUNKS_COLLECTION).stream():
+                    writer.add(*_copy_of(part, target_cp, CHUNKS_COLLECTION))
+                for part in writes:
+                    writer.add(*_copy_of(part, target_cp, WRITES_COLLECTION))
                 document = dict(snapshot.to_dict() or {})
                 document["thread_id"] = target
                 writer.add("set", target_cp, document)
@@ -637,13 +646,16 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         latest runs of a thread is never refused.
 
         The call is not a transaction, and it should not run at the same time
-        as a `prune` or `delete_thread` of the same thread; see `prune`.
+        as a `prune` or `delete_thread` of the same thread; see `prune`. Nor
+        while a run writes to one of the threads: a checkpoint stored in the
+        meantime is not looked at, so it can be left with a deleted parent, or
+        without the checkpoints it rebuilds a `DeltaChannel` from.
 
         Args:
             run_ids: The run IDs whose checkpoints should be deleted.
 
         Raises:
-            TypeError: If `run_ids` is a single string.
+            TypeError: If `run_ids` is a single string or bytes.
             NotImplementedError: If a checkpoint that stays may need a deleted
                 one to rebuild a `DeltaChannel`.
         """
@@ -687,29 +699,15 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
 
     def _keep_latest_sync(self, heads: Sequence[_Head]) -> None:
         """Delete what precedes the given heads; see `prune`."""
-        root_older: List[Any] = []
-        for head in heads:
-            if head.checkpoint_ns == "":
-                root_older = list(_older_checkpoints_query(head).stream())
-        calls = _finished_subgraph_calls(heads, _checkpoint_ids(root_older))
-
-        # Subgraph calls go first: once their root checkpoint is deleted,
-        # nothing tells a finished call from one that is still running.
+        calls = _finished_subgraph_calls(heads)
         writer = _BatchWriter(self.client)
         for head in heads:
             if head.checkpoint_ns in calls:
                 self._delete_namespace_sync(writer, head.checkpoints)
-        for head in heads:
-            if head.checkpoint_ns in calls:
                 continue
             if head.parent_checkpoint_id is not None:
                 writer.add("update", head.ref, {"parent_checkpoint_id": None})
-            older = (
-                root_older
-                if head.checkpoint_ns == ""
-                else list(_older_checkpoints_query(head).stream())
-            )
-            for snapshot in older:
+            for snapshot in list(_older_checkpoints_query(head).stream()):
                 self._delete_checkpoint_sync(writer, snapshot.reference)
         writer.flush()
 
@@ -727,15 +725,16 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         `"keep_latest"` keeps the latest checkpoint of each namespace, the one
         `get_tuple` loads, with its pending writes, and deletes the checkpoints
         stored before it. The kept checkpoint is left with no parent. The
-        namespace of a subgraph call is deleted together with the root graph
-        checkpoint the call started from; a subgraph compiled with
+        namespace of a subgraph call is deleted once the root graph has a later
+        checkpoint than the one the call started from; a subgraph compiled with
         `checkpointer=True` keeps its latest checkpoint.
 
         Only checkpoints older than the one read as latest are deleted, so a
         run that appends to a thread while it is pruned loses nothing. Forking
         or replaying from a checkpoint while it is deleted is not safe. A prune
-        that fails midway can be run again; until then, a checkpoint whose
-        deletion was cut short is still listed and may fail to load.
+        that fails midway can be run again. A checkpoint is deleted in one
+        commit; only one with 500 parts or more takes several, and until they
+        are all done it is still listed and may fail to load.
 
         Run one `prune`, `delete_for_runs` or `delete_thread` on a thread at a
         time. One that finds a checkpoint deleted under it stops with
@@ -750,7 +749,7 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
             strategy: `"keep_latest"` or `"delete"`.
 
         Raises:
-            TypeError: If `thread_ids` is a single string.
+            TypeError: If `thread_ids` is a single string or bytes.
             ValueError: If `strategy` is unknown.
             NotImplementedError: If `strategy` is `"keep_latest"` and a thread
                 uses a `DeltaChannel`.
@@ -782,8 +781,6 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
 
     async def _stored_ids_async(self, refs: Sequence[Any]) -> Set[str]:
         """IDs of the documents among `refs` that exist."""
-        if not refs:
-            return set()
         return {
             snap.id async for snap in self.async_client.get_all(refs) if snap.exists
         }
@@ -930,7 +927,9 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                             snapshot
                             async for snapshot in self.async_client.get_all(refs)
                         ]
-                        group = _full_matches(group, found)
+                        group = _accepted(
+                            self.serde, _existing_in_order(refs, found), None, filter
+                        )
                     for snapshot, metadata in group:
                         yield await self._load_tuple_async(snapshot, metadata)
                         if remaining is not None:
@@ -984,13 +983,16 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         once_refs, chunked = _write_once_refs(entries)
         stored = await self._stored_ids_async(once_refs) if chunked else set()
         while True:
+            regular, special = _pending_write_ops(entries, stored)
             writer = _AsyncBatchWriter(self.async_client)
             try:
-                for kind, ref, data in _pending_write_ops(entries, stored):
+                for kind, ref, data in regular + special:
                     await writer.add(kind, ref, data)
                 await writer.flush()
                 return
             except _CREATE_REJECTED:
+                if writer.committed >= len(regular):
+                    raise
                 found = await self._stored_ids_async(once_refs)
                 if found <= stored:
                     raise
@@ -999,12 +1001,14 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     async def _delete_checkpoint_async(
         self, writer: _AsyncBatchWriter, cp_ref: Any
     ) -> None:
-        """Queue the deletion of a checkpoint's parts, then of its document."""
+        """Queue the deletion of a checkpoint; see `_delete_checkpoint_sync`."""
+        ops: List[_Op] = []
         for name in (CHUNKS_COLLECTION, WRITES_COLLECTION):
             parts = _keys_only(cp_ref.collection(name))
-            for part in [part async for part in parts.stream()]:
-                await writer.add("delete", part.reference)
-        await writer.add("delete", cp_ref)
+            ops.extend(
+                [("delete", part.reference, None) async for part in parts.stream()]
+            )
+        await writer.add_group([*ops, ("delete", cp_ref, None)])
 
     async def _delete_namespace_async(
         self, writer: _AsyncBatchWriter, checkpoints: Any
@@ -1058,13 +1062,14 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
             source_checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
             async for snapshot in self._iter_checkpoints_async(source_checkpoints):
                 target_cp = target_checkpoints.document(snapshot.id)
-                for name in (CHUNKS_COLLECTION, WRITES_COLLECTION):
-                    async for part in snapshot.reference.collection(name).stream():
-                        await writer.add(
-                            "set",
-                            target_cp.collection(name).document(part.id),
-                            dict(part.to_dict() or {}),
-                        )
+                source_cp = snapshot.reference
+                # Writes before chunks; see `copy_thread`.
+                source_writes = source_cp.collection(WRITES_COLLECTION)
+                writes = [part async for part in source_writes.stream()]
+                async for part in source_cp.collection(CHUNKS_COLLECTION).stream():
+                    await writer.add(*_copy_of(part, target_cp, CHUNKS_COLLECTION))
+                for part in writes:
+                    await writer.add(*_copy_of(part, target_cp, WRITES_COLLECTION))
                 document = dict(snapshot.to_dict() or {})
                 document["thread_id"] = target
                 await writer.add("set", target_cp, document)
@@ -1114,30 +1119,16 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
 
     async def _keep_latest_async(self, heads: Sequence[_Head]) -> None:
         """Delete what precedes the given heads; see `prune`."""
-        root_older: List[Any] = []
-        for head in heads:
-            if head.checkpoint_ns == "":
-                query = _older_checkpoints_query(head)
-                root_older = [snap async for snap in query.stream()]
-        calls = _finished_subgraph_calls(heads, _checkpoint_ids(root_older))
-
-        # Subgraph calls go first: once their root checkpoint is deleted,
-        # nothing tells a finished call from one that is still running.
+        calls = _finished_subgraph_calls(heads)
         writer = _AsyncBatchWriter(self.async_client)
         for head in heads:
             if head.checkpoint_ns in calls:
                 await self._delete_namespace_async(writer, head.checkpoints)
-        for head in heads:
-            if head.checkpoint_ns in calls:
                 continue
             if head.parent_checkpoint_id is not None:
                 await writer.add("update", head.ref, {"parent_checkpoint_id": None})
-            if head.checkpoint_ns == "":
-                older = root_older
-            else:
-                query = _older_checkpoints_query(head)
-                older = [snap async for snap in query.stream()]
-            for snapshot in older:
+            query = _older_checkpoints_query(head)
+            for snapshot in [snap async for snap in query.stream()]:
                 await self._delete_checkpoint_async(writer, snapshot.reference)
         await writer.flush()
 

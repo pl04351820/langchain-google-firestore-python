@@ -39,7 +39,6 @@ from langgraph.checkpoint.serde.types import ERROR
 
 from langchain_google_firestore import (
     FirestoreCheckpointSaver,
-    langgraph_checkpoint,
     langgraph_checkpoint_utils,
 )
 
@@ -240,7 +239,7 @@ def values(request: pytest.FixtureRequest) -> Tuple[bytes, bytes]:
 @pytest.fixture(autouse=True)
 def lowered_limits() -> Iterator[None]:
     with (
-        patch.object(langgraph_checkpoint, "_MAX_INLINE_BYTES", 2_000),
+        patch.object(langgraph_checkpoint_utils, "_MAX_INLINE_BYTES", 2_000),
         patch.object(langgraph_checkpoint_utils, "_CHUNK_BYTES", 1_000),
         patch.object(langgraph_checkpoint_utils, "WRITE_BATCH_SIZE", 2),
     ):

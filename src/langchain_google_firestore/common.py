@@ -12,30 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 from typing import Any, Optional
 
 from google.cloud import firestore  # type: ignore
-from google.cloud.firestore_v1.services.firestore.transports.base import (  # type: ignore
-    DEFAULT_CLIENT_INFO,
-)
 
 
 def _with_user_agent(user_agent: str, client: Any, client_class: Any) -> Any:
-    """Add `user_agent` to a client, creating a default client if none is given."""
-    # google-cloud-firestore before 2.34.3 does not send the ClientInfo that a
-    # client was created with: its gRPC transport reads this module-wide
-    # default instead. Setting the user agent here is what puts it on the wire
-    # with those releases. It is shared by every Firestore client that makes
-    # its first call afterwards in the process.
-    client_info = DEFAULT_CLIENT_INFO
-    client_info.user_agent = user_agent
+    """Add `user_agent` to a client, creating a default client if none is given.
+
+    The client gets a ClientInfo of its own, so the user agent does not appear
+    on other Firestore clients in the process. google-cloud-firestore sends a
+    client's ClientInfo from release 2.34.3 on, and reads it when the client
+    makes its first call: a client that has already made a call keeps the user
+    agent it had.
+    """
     if not client:
-        client = client_class(client_info=client_info)
+        client = client_class()
     client_agent = client._client_info.user_agent
-    if not client_agent:
-        client._client_info.user_agent = user_agent
-    elif user_agent not in client_agent:
-        client._client_info.user_agent = " ".join([user_agent, client_agent])
+    if client_agent and user_agent in client_agent:
+        return client
+    client_info = copy.copy(client._client_info)
+    client_info.user_agent = " ".join(filter(None, [user_agent, client_agent]))
+    client._client_info = client_info
     return client
 
 

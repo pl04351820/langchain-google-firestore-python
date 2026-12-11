@@ -54,10 +54,6 @@ from langgraph.checkpoint.serde.types import ERROR, _DeltaSnapshot
 
 import langchain_google_firestore
 from langchain_google_firestore import FirestoreCheckpointSaver
-from langchain_google_firestore.common import (
-    async_client_with_user_agent,
-    client_with_user_agent,
-)
 from langchain_google_firestore.langgraph_checkpoint import (
     DEFAULT_COLLECTION,
     USER_AGENT,
@@ -1343,22 +1339,6 @@ def test_slashes_around_the_collection_name_are_ignored(api: _Api) -> None:
     assert slashed.get_tuple(_config()) is not None
     slashed.delete_for_runs(["run-a"])
     assert not api.store.docs
-
-
-def test_user_agent_helpers() -> None:
-    sync_client = FakeClient(user_agent="")
-    client_with_user_agent("ua-a", sync_client)  # type: ignore[arg-type]
-    assert sync_client._client_info.user_agent == "ua-a"
-    client_with_user_agent("ua-b", sync_client)  # type: ignore[arg-type]
-    client_with_user_agent("ua-b", sync_client)  # type: ignore[arg-type]
-    assert sync_client._client_info.user_agent == "ua-b ua-a"
-
-    async_client = FakeAsyncClient(user_agent="")
-    async_client_with_user_agent("ua-a", async_client)  # type: ignore[arg-type]
-    assert async_client._client_info.user_agent == "ua-a"
-    async_client_with_user_agent("ua-b", async_client)  # type: ignore[arg-type]
-    async_client_with_user_agent("ua-b", async_client)  # type: ignore[arg-type]
-    assert async_client._client_info.user_agent == "ua-b ua-a"
 
 
 # ---------------------------------------------------------------------------

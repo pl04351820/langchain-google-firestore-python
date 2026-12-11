@@ -470,9 +470,6 @@ class _NamespaceScan:
 
     def add_page(self, page: Sequence[Any]) -> None:
         """Take a page of items and move the start of the next page."""
-        if not page:
-            self.start = self.end
-            return
         counted = False
         namespace: Tuple[str, ...] = ()
         for snapshot in page:
@@ -487,6 +484,10 @@ class _NamespaceScan:
             if not self._found or self._found[-1] != shortened:
                 self._found.append(shortened)
 
+        if len(page) < NAMESPACE_PAGE_SIZE:
+            # A page that is not full is the last one.
+            self.start = self.end
+            return
         shortened = self._shortened(namespace)
         if not counted:
             # The last item has expired, but a later item of its namespace may

@@ -914,6 +914,15 @@ def test_list_namespaces_reads_one_page_per_namespace(
 
     assert len(api.list_namespaces(prefix=("wide",), limit=1000)) == 300
 
+    # A page that is not full is the last one: no query follows it.
+    small = new_store()
+    for name in ("a", "b", "c"):
+        small.put((name,), "k", {})
+    small.backend.reset_counters()
+    assert small.list_namespaces() == [("a",), ("b",), ("c",)]
+    assert small.backend.rpcs == 1
+    assert new_store().list_namespaces() == []
+
 
 # ---------------------------------------------------------------------------
 # batch

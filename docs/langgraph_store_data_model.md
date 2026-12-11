@@ -93,7 +93,7 @@ precision.
 | `search` without `filter` | One query on the ID range, with the offset and limit applied by Firestore. A store that omits expired items reads pages instead, as with a filter. |
 | `search` with `filter` | Queries on the ID range, 100 items per page. The filter is applied to the items read, until `limit` items pass it. |
 | `search` with `query` | One nearest-neighbour query on the vector collection, then one batch get for the items it points to. Repeated with more neighbours when the filter drops too many. |
-| `list_namespaces` | Key-range queries of 50 items that return only `namespace` and `expires_at`. After each page the scan jumps past the last namespace, so the cost follows the number of namespaces, not the number of items. |
+| `list_namespaces` | Key-range queries of 50 items that return only `namespace` and `expires_at`. After each page the scan jumps past the last namespace, so the cost follows the number of namespaces, not the number of items. A page that is not full ends the scan. |
 | `sweep_ttl` | Per collection, key-only queries on `expires_at` of up to 500 documents, each followed by one commit that deletes them. A delete only goes through if the document was not written since the query. |
 
 Within one `batch`, reads see the store as it was before the batch. Writes are

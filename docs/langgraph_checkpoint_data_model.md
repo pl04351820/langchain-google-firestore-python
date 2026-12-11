@@ -105,14 +105,16 @@ nothing is ever decoded from a document ID. `thread_id` is converted with
 | `get_tuple` with a checkpoint ID | One document get and one query on `langgraph_writes`. One batch get more for each of the checkpoint and its writes when they are chunked. |
 | `get_tuple` without an ID | Same, with a query (`checkpoint_id` descending, limit 1) instead of the get. |
 | `list` | Queries ordered by `checkpoint_id` descending, 20 checkpoints per page, plus one `langgraph_writes` query per checkpoint returned. `before` and `limit` are applied by the query. |
-| `list` with `filter` | Metadata is opaque, so the filter runs on the client: a metadata-only scan of the namespace, 100 checkpoints per page, then one get per match. |
+| `list` with `filter` | Metadata is opaque, so the filter runs on the client: a metadata-only scan of the namespace, 100 checkpoints per page, then batch gets of the matches, at most 20 at a time. |
 | `delete_thread` | Lists the namespaces, then per namespace a key-only query for its checkpoints and, per checkpoint, key-only queries for its chunks and writes. Deletes are batched. |
 | `copy_thread` | Lists the namespaces, pages through each one's checkpoints, and reads each checkpoint's chunks and writes. Writes are batched, each checkpoint document after its parts. |
 | `prune` with `"keep_latest"` | Lists the namespaces and reads the latest checkpoint of each. Then, per namespace it keeps, one query for the IDs of the older checkpoints and, per checkpoint deleted, key-only queries for its chunks and writes. Deletes are batched. |
 | `prune` with `"delete"` | Same as `delete_thread`, once per thread. |
 | `delete_for_runs` | One collection group query on `run_id` per 30 run IDs. Then, per namespace that has a match, one query for the parent and metadata of the checkpoints stored after the oldest match, and per checkpoint deleted, key-only queries for its chunks and writes. Deletes are batched. |
 
-`list` without a thread ID walks every thread in the collection.
+`list` without a thread ID walks every thread in the collection, one thread at
+a time as the results are consumed. With only a synchronous client, `alist`
+also fetches one checkpoint at a time, in a worker thread.
 
 ## Pruning and deleting runs
 

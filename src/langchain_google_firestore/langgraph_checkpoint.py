@@ -284,21 +284,42 @@ def _matches_metadata_filter(
     )
 
 
-def _accept(
+# (checkpoint snapshot, its metadata)
+_Match = Tuple[Any, CheckpointMetadata]
+
+
+def _accepted(
     serde: SerializerProtocol,
-    data: Dict[str, Any],
+    page: Sequence[Any],
     before_id: Optional[str],
     filter_criteria: Optional[Dict[str, Any]],
-) -> Optional[CheckpointMetadata]:
-    """Return a listed checkpoint's metadata, or None if it is filtered out."""
-    if before_id is not None and data["checkpoint_id"] >= before_id:
-        return None
-    metadata: CheckpointMetadata = serde.loads_typed(
-        (data["metadata_type"], data["metadata_data"])
-    )
-    if not _matches_metadata_filter(metadata, filter_criteria):
-        return None
-    return metadata
+) -> List[_Match]:
+    """The checkpoints of a listed page that pass the filters, with metadata."""
+    matches: List[_Match] = []
+    for snapshot in page:
+        data = snapshot.to_dict() or {}
+        if before_id is not None and data["checkpoint_id"] >= before_id:
+            continue
+        metadata: CheckpointMetadata = serde.loads_typed(
+            (data["metadata_type"], data["metadata_data"])
+        )
+        if _matches_metadata_filter(metadata, filter_criteria):
+            matches.append((snapshot, metadata))
+    return matches
+
+
+def _full_matches(matches: Sequence[_Match], found: Sequence[Any]) -> List[_Match]:
+    """Pair matches of a metadata-only scan with their full snapshots.
+
+    `found` is the batch get of the matches. It comes back in no particular
+    order, and a checkpoint deleted since the scan comes back as missing.
+    """
+    full = {snapshot.reference.path: snapshot for snapshot in found if snapshot.exists}
+    return [
+        (full[snapshot.reference.path], metadata)
+        for snapshot, metadata in matches
+        if snapshot.reference.path in full
+    ]
 
 
 def _list_bounds(
@@ -430,12 +451,31 @@ class _Head(NamedTuple):
     uses_delta_channel: bool
 
 
-class _RunDeletion(NamedTuple):
-    """What deleting the checkpoints of some runs does to one namespace."""
+class _RunDeletion:
+    """What deleting the checkpoints of some runs does to one namespace.
 
-    doomed: List[Any]
-    orphaned: List[Any]
-    blocked_thread: Optional[str]
+    `doomed` maps the IDs of the checkpoints to delete to their references.
+    """
+
+    def __init__(self, serde: SerializerProtocol, doomed: Dict[str, Any]) -> None:
+        self._serde = serde
+        self._doomed = doomed
+        self.doomed: List[Any] = list(doomed.values())
+        self.orphaned: List[Any] = []
+        self.blocked_thread: Optional[str] = None
+
+    def add_later(self, snapshot: Any) -> None:
+        """Take in a checkpoint stored after the oldest doomed one."""
+        data = snapshot.to_dict() or {}
+        if data["checkpoint_id"] in self._doomed:
+            return
+        metadata: CheckpointMetadata = self._serde.loads_typed(
+            (data["metadata_type"], data["metadata_data"])
+        )
+        if _rebuilds_from_ancestors(metadata):
+            self.blocked_thread = data["thread_id"]
+        if data.get("parent_checkpoint_id") in self._doomed:
+            self.orphaned.append(snapshot.reference)
 
 
 def _rebuilds_from_ancestors(metadata: CheckpointMetadata) -> bool:
@@ -567,26 +607,6 @@ def _later_checkpoints_query(doomed: Dict[str, Any]) -> Any:
     checkpoints = next(iter(doomed.values())).parent
     later = FieldFilter("checkpoint_id", ">", min(doomed))
     return checkpoints.where(filter=later).select(_LINEAGE_FIELDS)
-
-
-def _run_deletion(
-    serde: SerializerProtocol, doomed: Dict[str, Any], later: Sequence[Any]
-) -> _RunDeletion:
-    """Work out what deleting `doomed` does to the checkpoints stored after it."""
-    orphaned: List[Any] = []
-    blocked_thread: Optional[str] = None
-    for snapshot in later:
-        data = snapshot.to_dict() or {}
-        if data["checkpoint_id"] in doomed:
-            continue
-        metadata: CheckpointMetadata = serde.loads_typed(
-            (data["metadata_type"], data["metadata_data"])
-        )
-        if _rebuilds_from_ancestors(metadata):
-            blocked_thread = data["thread_id"]
-        if data.get("parent_checkpoint_id") in doomed:
-            orphaned.append(snapshot.reference)
-    return _RunDeletion(list(doomed.values()), orphaned, blocked_thread)
 
 
 def _refuse_blocked_run_deletions(deletions: Sequence[_RunDeletion]) -> None:
@@ -882,23 +902,22 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
             self.serde, data, payload, pending_writes, metadata
         )
 
-    def _namespace_refs_sync(self, config: Optional[RunnableConfig]) -> List[Any]:
+    def _namespace_refs_sync(self, config: Optional[RunnableConfig]) -> Iterator[Any]:
+        """Yield the namespaces a listing covers, reading them as it goes."""
         configurable = (config or {}).get("configurable", {})
         thread_id = configurable.get("thread_id")
         if thread_id is None:
-            refs: List[Any] = []
             threads = self.client.collection(self.collection_name)
             for thread_ref in threads.list_documents():
-                refs.extend(
-                    thread_ref.collection(NAMESPACES_COLLECTION).list_documents()
-                )
-            return refs
+                yield from thread_ref.collection(NAMESPACES_COLLECTION).list_documents()
+            return
 
         checkpoint_ns = configurable.get("checkpoint_ns")
         if checkpoint_ns is not None:
-            return [self._namespace_ref(self.client, str(thread_id), checkpoint_ns)]
+            yield self._namespace_ref(self.client, str(thread_id), checkpoint_ns)
+            return
         thread_ref = self._thread_ref(self.client, str(thread_id))
-        return list(thread_ref.collection(NAMESPACES_COLLECTION).list_documents())
+        yield from thread_ref.collection(NAMESPACES_COLLECTION).list_documents()
 
     def _iter_checkpoints_sync(self, checkpoints: Any) -> Iterator[Any]:
         """Yield every checkpoint snapshot of a namespace, one page at a time."""
@@ -944,13 +963,14 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         """List checkpoints, newest first within each namespace.
 
         `filter` is matched against checkpoint metadata on the client: every
-        checkpoint of the namespace is scanned (metadata only) and the full
-        checkpoint is fetched for matches.
+        checkpoint of the namespace is scanned (metadata only) and the matches
+        are then read in full, a batch at a time.
         """
         if limit is not None and limit <= 0:
             return
         remaining = limit
         target_id, before_id = _list_bounds(config, before)
+        scanned = bool(filter) and target_id is None
 
         for ns_ref in self._namespace_refs_sync(config):
             checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
@@ -962,24 +982,23 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                     page = [snapshot] if snapshot.exists else []
                 else:
                     query = _checkpoint_page_query(
-                        checkpoints, cursor, page_size, bool(filter)
+                        checkpoints, cursor, page_size, scanned
                     )
                     page = list(query.stream())
 
-                for snapshot in page:
-                    data = snapshot.to_dict() or {}
-                    metadata = _accept(self.serde, data, before_id, filter)
-                    if metadata is None:
-                        continue
-                    if filter and target_id is None:
-                        snapshot = snapshot.reference.get()
-                        if not snapshot.exists:
-                            continue
-                    yield self._load_tuple_sync(snapshot, metadata)
-                    if remaining is not None:
-                        remaining -= 1
-                        if remaining <= 0:
-                            return
+                matches = _accepted(self.serde, page, before_id, filter)
+                while matches:
+                    count = _page_size(None, remaining)
+                    group, matches = matches[:count], matches[count:]
+                    if scanned:
+                        refs = [snapshot.reference for snapshot, _ in group]
+                        group = _full_matches(group, list(self.client.get_all(refs)))
+                    for snapshot, metadata in group:
+                        yield self._load_tuple_sync(snapshot, metadata)
+                        if remaining is not None:
+                            remaining -= 1
+                            if remaining <= 0:
+                                return
 
                 if target_id is not None or len(page) < page_size:
                     break
@@ -1130,12 +1149,12 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
             for snapshot in query.stream():
                 _add_run_checkpoint(found, self.collection_name, snapshot)
 
-        deletions = [
-            _run_deletion(
-                self.serde, doomed, list(_later_checkpoints_query(doomed).stream())
-            )
-            for doomed in found.values()
-        ]
+        deletions: List[_RunDeletion] = []
+        for doomed in found.values():
+            deletion = _RunDeletion(self.serde, doomed)
+            for snapshot in _later_checkpoints_query(doomed).stream():
+                deletion.add_later(snapshot)
+            deletions.append(deletion)
         _refuse_blocked_run_deletions(deletions)
 
         writer = _BatchWriter(self.client)
@@ -1291,30 +1310,27 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
 
     async def _namespace_refs_async(
         self, config: Optional[RunnableConfig]
-    ) -> List[Any]:
+    ) -> AsyncIterator[Any]:
+        """Yield the namespaces a listing covers, reading them as it goes."""
         configurable = (config or {}).get("configurable", {})
         thread_id = configurable.get("thread_id")
         if thread_id is None:
-            refs: List[Any] = []
             threads = self.async_client.collection(self.collection_name)
             async for thread_ref in threads.list_documents():
                 namespaces = thread_ref.collection(NAMESPACES_COLLECTION)
                 async for ns_ref in namespaces.list_documents():
-                    refs.append(ns_ref)
-            return refs
+                    yield ns_ref
+            return
 
         checkpoint_ns = configurable.get("checkpoint_ns")
         if checkpoint_ns is not None:
-            return [
-                self._namespace_ref(self.async_client, str(thread_id), checkpoint_ns)
-            ]
+            yield self._namespace_ref(self.async_client, str(thread_id), checkpoint_ns)
+            return
         thread_ref = self._thread_ref(self.async_client, str(thread_id))
-        return [
-            ns_ref
-            async for ns_ref in thread_ref.collection(
-                NAMESPACES_COLLECTION
-            ).list_documents()
-        ]
+        async for ns_ref in thread_ref.collection(
+            NAMESPACES_COLLECTION
+        ).list_documents():
+            yield ns_ref
 
     async def _iter_checkpoints_async(self, checkpoints: Any) -> AsyncIterator[Any]:
         """Yield every checkpoint snapshot of a namespace, one page at a time."""
@@ -1362,23 +1378,24 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         before: Optional[RunnableConfig] = None,
         limit: Optional[int] = None,
     ) -> AsyncIterator[CheckpointTuple]:
-        """List checkpoints, newest first within each namespace."""
+        """List checkpoints, newest first within each namespace; see `list`."""
         if self._use_sync_in_thread():
-            items = await asyncio.to_thread(
-                lambda: list(
-                    self.list(config, filter=filter, before=before, limit=limit)
-                )
-            )
-            for item in items:
+            # Pull one checkpoint at a time, so that a caller who stops early
+            # does not pay for the rest of the listing.
+            listing = self.list(config, filter=filter, before=before, limit=limit)
+            while True:
+                item = await asyncio.to_thread(next, listing, None)
+                if item is None:
+                    return
                 yield item
-            return
 
         if limit is not None and limit <= 0:
             return
         remaining = limit
         target_id, before_id = _list_bounds(config, before)
+        scanned = bool(filter) and target_id is None
 
-        for ns_ref in await self._namespace_refs_async(config):
+        async for ns_ref in self._namespace_refs_async(config):
             checkpoints = ns_ref.collection(CHECKPOINTS_COLLECTION)
             cursor = before_id
             while True:
@@ -1390,24 +1407,27 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
                     page = [snapshot] if snapshot.exists else []
                 else:
                     query = _checkpoint_page_query(
-                        checkpoints, cursor, page_size, bool(filter)
+                        checkpoints, cursor, page_size, scanned
                     )
                     page = [snapshot async for snapshot in query.stream()]
 
-                for snapshot in page:
-                    data = snapshot.to_dict() or {}
-                    metadata = _accept(self.serde, data, before_id, filter)
-                    if metadata is None:
-                        continue
-                    if filter and target_id is None:
-                        snapshot = await snapshot.reference.get()
-                        if not snapshot.exists:
-                            continue
-                    yield await self._load_tuple_async(snapshot, metadata)
-                    if remaining is not None:
-                        remaining -= 1
-                        if remaining <= 0:
-                            return
+                matches = _accepted(self.serde, page, before_id, filter)
+                while matches:
+                    count = _page_size(None, remaining)
+                    group, matches = matches[:count], matches[count:]
+                    if scanned:
+                        refs = [snapshot.reference for snapshot, _ in group]
+                        found = [
+                            snapshot
+                            async for snapshot in self.async_client.get_all(refs)
+                        ]
+                        group = _full_matches(group, found)
+                    for snapshot, metadata in group:
+                        yield await self._load_tuple_async(snapshot, metadata)
+                        if remaining is not None:
+                            remaining -= 1
+                            if remaining <= 0:
+                                return
 
                 if target_id is not None or len(page) < page_size:
                     break
@@ -1556,8 +1576,10 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
 
         deletions: List[_RunDeletion] = []
         for doomed in found.values():
-            later = [snap async for snap in _later_checkpoints_query(doomed).stream()]
-            deletions.append(_run_deletion(self.serde, doomed, later))
+            deletion = _RunDeletion(self.serde, doomed)
+            async for snapshot in _later_checkpoints_query(doomed).stream():
+                deletion.add_later(snapshot)
+            deletions.append(deletion)
         _refuse_blocked_run_deletions(deletions)
 
         writer = _AsyncBatchWriter(self.async_client)

@@ -618,6 +618,9 @@ def test_list_pages_limits_and_filters(api: _Api) -> None:
     # The scan reads metadata only; full checkpoints are fetched for matches.
     assert api.store.projected_reads[CHECKPOINTS_COLLECTION] == 45
     assert api.store.reads[CHECKPOINTS_COLLECTION] == len(loops) == 22
+    # One page of metadata, two batch gets for the 22 matches, and one read of
+    # pending writes for each.
+    assert api.store.rpcs == 1 + 2 + 22
 
     api.store.reset_counters()
     newest = api.list(_config(), filter={"source": "input", "step": 44}, limit=1)
@@ -649,6 +652,13 @@ def test_list_across_namespaces_and_threads(api: _Api) -> None:
     ]
     assert sorted(_ids(api.list(None))) == ["cp-a", "cp-b", "cp-c"]
     assert len(api.list(None, limit=2)) == 2
+
+    # Threads are walked as the listing is consumed: the threads, the
+    # namespaces of the first one, its newest checkpoint and the pending
+    # writes of that checkpoint.
+    api.store.reset_counters()
+    assert len(api.list(None, limit=1)) == 1
+    assert api.store.rpcs == 4
 
 
 def test_list_skips_a_checkpoint_deleted_during_the_scan(api: _Api) -> None:
@@ -1071,6 +1081,24 @@ def test_sync_only_saver_runs_async_calls_on_the_sync_client() -> None:
     assert loaded.checkpoint["channel_values"] == {"n": 1}
     with pytest.raises(RuntimeError, match="Pass `async_client=`"):
         saver.async_client
+
+
+def test_sync_only_saver_lists_lazily_from_async_code() -> None:
+    api = _Api("sync")
+    _put_chain(api, "t1", 45)
+
+    async def newest_two() -> List[str]:
+        ids: List[str] = []
+        async for item in api.saver.alist(_config()):
+            ids.append(item.checkpoint["id"])
+            if len(ids) == 2:
+                break
+        return ids
+
+    api.store.reset_counters()
+    assert asyncio.run(newest_two()) == ["cp-0044", "cp-0043"]
+    # One page of checkpoints, and the pending writes of the two consumed.
+    assert api.store.rpcs == 3
 
 
 def test_both_clients_read_the_same_data() -> None:

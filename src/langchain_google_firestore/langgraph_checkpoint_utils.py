@@ -78,6 +78,10 @@ _DeltaSnapshot: Any = getattr(serde_types, "_DeltaSnapshot", None)
 # again unless one of them has appeared.
 _CREATE_REJECTED = (AlreadyExists, ValueError)
 
+# What the names of the chunk documents of a checkpoint's own payload start
+# with. Those of a pending write start with the ID of its write document.
+_CHECKPOINT_CHUNKS = "cp"
+
 # (kind, document reference, document data); kind is "set", "create", "update"
 # or "delete".
 _Op = Tuple[str, Any, Optional[Dict[str, Any]]]
@@ -98,21 +102,42 @@ def _encode_write_id(task_id: str, idx: int) -> str:
     return _encode_doc_id(f"{quote(task_id, safe='')}:{idx}")
 
 
-def _split_chunks(data: bytes) -> List[bytes]:
-    """Split a serialized value into pieces that each fit in one document."""
-    return [data[i : i + _CHUNK_BYTES] for i in range(0, len(data), _CHUNK_BYTES)]
+def _chunk_refs(cp_ref: Any, owner: str, sha256: str, count: int) -> List[Any]:
+    """References of the chunk documents that hold one value.
 
-
-def _checkpoint_chunk_refs(cp_ref: Any, count: int) -> List[Any]:
-    """References of the chunk documents holding a checkpoint's payload."""
+    `owner` is `_CHECKPOINT_CHUNKS` for the payload of the checkpoint itself,
+    or the ID of a pending write's document for the value of that write.
+    """
     chunks = cp_ref.collection(CHUNKS_COLLECTION)
-    return [chunks.document(f"cp_{index:06d}") for index in range(count)]
+    return [chunks.document(f"{owner}_{sha256}_{index:06d}") for index in range(count)]
 
 
-def _write_chunk_refs(cp_ref: Any, write_doc_id: str, count: int) -> List[Any]:
-    """References of the chunk documents holding one pending write's value."""
-    chunks = cp_ref.collection(CHUNKS_COLLECTION)
-    return [chunks.document(f"{write_doc_id}_{index:06d}") for index in range(count)]
+def _chunk_docs(
+    cp_ref: Any, owner: str, data: bytes
+) -> Tuple[str, List[Tuple[Any, Dict[str, Any]]]]:
+    """Split a serialized value into chunk documents that each fit the limit.
+
+    Returns the SHA-256 of the value and the (reference, document) pairs. The
+    hash is part of every chunk's name. Two writers that store different
+    values for the same owner therefore never write the same chunk document,
+    and two that store the same value write the same bytes: the chunks that
+    a checkpoint or write document names are always those of one value.
+    """
+    sha256 = hashlib.sha256(data).hexdigest()
+    pieces = [data[i : i + _CHUNK_BYTES] for i in range(0, len(data), _CHUNK_BYTES)]
+    refs = _chunk_refs(cp_ref, owner, sha256, len(pieces))
+    return sha256, [(ref, {"data": piece}) for ref, piece in zip(refs, pieces)]
+
+
+def _stored_chunk_refs(cp_ref: Any, owner: str, data: Dict[str, Any]) -> List[Any]:
+    """References of the chunks that a checkpoint or write document names.
+
+    The list is empty when the document holds its value itself.
+    """
+    count = data.get("chunk_count", 0)
+    if not count:
+        return []
+    return _chunk_refs(cp_ref, owner, data["chunk_sha256"], count)
 
 
 def _join_chunks(refs: Sequence[Any], chunk_data: Dict[str, bytes], what: str) -> bytes:
@@ -162,8 +187,8 @@ def _pending_write_ops(entries: Sequence[_WriteEntry], stored: Set[str]) -> List
     """Build the writes that store pending writes, except those in `stored`.
 
     A regular write is created, so its commit is rejected when another writer
-    stored it first. Chunks are overwritten: a write that never completed may
-    have left some behind.
+    stored it first. Its chunks are set: they are named after the value, so a
+    chunk that is already there holds the same bytes.
     """
     ops: List[_Op] = []
     for write_once, write_ref, document, chunk_docs in entries:
@@ -343,7 +368,7 @@ def _pending_chunk_refs(
     """References of every chunk document needed by a checkpoint's writes."""
     refs: List[Any] = []
     for doc_id, data in rows:
-        refs.extend(_write_chunk_refs(cp_ref, doc_id, data.get("chunk_count", 0)))
+        refs.extend(_stored_chunk_refs(cp_ref, doc_id, data))
     return refs
 
 
@@ -360,13 +385,9 @@ def _decode_pending_writes(
     )
     pending: List[PendingWrite] = []
     for doc_id, data in ordered:
-        count = data.get("chunk_count", 0)
-        if count:
-            value = _join_chunks(
-                _write_chunk_refs(cp_ref, doc_id, count),
-                chunk_data,
-                f"Pending write '{doc_id}'",
-            )
+        refs = _stored_chunk_refs(cp_ref, doc_id, data)
+        if refs:
+            value = _join_chunks(refs, chunk_data, f"Pending write '{doc_id}'")
         else:
             value = data["value_data"]
         pending.append(

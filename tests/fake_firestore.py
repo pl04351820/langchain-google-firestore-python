@@ -89,6 +89,9 @@ class FakeFirestore:
         self.precondition_error_shape: Optional[str] = None
         self.after_query_hook: Optional[Callable[[], None]] = None
         self.after_get_all_hook: Optional[Callable[[], None]] = None
+        # Called before every round trip; a test can block in it to decide
+        # the order in which concurrent callers reach Firestore.
+        self.before_rpc_hook: Optional[Callable[[], None]] = None
         # (collection ID, filtered fields) of every collection group query.
         self.group_queries: List[Tuple[str, Tuple[str, ...]]] = []
         self.reset_counters()
@@ -101,6 +104,12 @@ class FakeFirestore:
         self.writes: collections.Counter = collections.Counter()
         self.deletes: collections.Counter = collections.Counter()
 
+    def begin_rpc(self) -> None:
+        """Count one round trip, once `before_rpc_hook` lets it start."""
+        if self.before_rpc_hook is not None:
+            self.before_rpc_hook()
+        self.rpcs += 1
+
     # -- reads -------------------------------------------------------------
 
     def get(self, path: Path) -> Optional[Dict[str, Any]]:
@@ -110,7 +119,7 @@ class FakeFirestore:
 
     def get_all(self, paths: Sequence[Path]) -> List[Optional[Dict[str, Any]]]:
         """Read several documents in one round trip."""
-        self.rpcs += 1
+        self.begin_rpc()
         found = [self.get(path) for path in paths]
         hook, self.after_get_all_hook = self.after_get_all_hook, None
         if hook is not None:
@@ -119,7 +128,7 @@ class FakeFirestore:
 
     def list_ids(self, col_path: Path) -> List[str]:
         """IDs under a collection, including documents that only have children."""
-        self.rpcs += 1
+        self.begin_rpc()
         depth = len(col_path)
         response_bytes = sum(
             document_size(path, data)
@@ -148,7 +157,7 @@ class FakeFirestore:
         group: bool = False,
     ) -> List[Tuple[Path, Dict[str, Any]]]:
         """Run a query on one collection, or on every collection with its ID."""
-        self.rpcs += 1
+        self.begin_rpc()
         depth = len(col_path)
         for flt in filters:
             if flt.op_string == "in" and not 0 < len(flt.value) <= MAX_IN_VALUES:
@@ -213,7 +222,7 @@ class FakeFirestore:
         return error
 
     def commit(self, ops: Sequence[_BatchOp]) -> None:
-        self.rpcs += 1
+        self.begin_rpc()
         self.commits += 1
         if self.fail_commit_at is not None and self.commits == self.fail_commit_at:
             raise self.commit_failure
@@ -386,7 +395,7 @@ class FakeDocumentRef:
         return FakeCollectionRef(self._store, (*self._path, name))
 
     def get(self) -> FakeSnapshot:
-        self._store.rpcs += 1
+        self._store.begin_rpc()
         return FakeSnapshot(self, self._store.get(self._path))
 
 
@@ -488,7 +497,7 @@ class FakeAsyncDocumentRef:
         return FakeAsyncCollectionRef(self._store, (*self._path, name))
 
     async def get(self) -> FakeSnapshot:
-        self._store.rpcs += 1
+        self._store.begin_rpc()
         return FakeSnapshot(self, self._store.get(self._path))
 
 

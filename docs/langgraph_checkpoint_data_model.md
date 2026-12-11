@@ -32,8 +32,8 @@ checkpoints of the same thread also write.
 
 | Document | Fields |
 |---|---|
-| Checkpoint: `langgraph_checkpoints/{checkpoint_id}` | `thread_id`, `checkpoint_ns`, `checkpoint_id`, `parent_checkpoint_id`, `run_id` (only when the metadata has one), `checkpoint_type`, `checkpoint_data` (bytes, absent when chunked), `checkpoint_size`, `chunk_count`, `metadata_type`, `metadata_data` (bytes) |
-| Pending write: `langgraph_writes/{id}` | `task_id`, `idx`, `channel`, `task_path`, `value_type`, `value_data` (bytes, absent when chunked), `value_size`, `chunk_count` |
+| Checkpoint: `langgraph_checkpoints/{checkpoint_id}` | `thread_id`, `checkpoint_ns`, `checkpoint_id`, `parent_checkpoint_id`, `run_id` (only when the metadata has one), `checkpoint_type`, `checkpoint_data` (bytes, absent when chunked), `checkpoint_size`, `chunk_count`, `chunk_sha256` (only when chunked), `metadata_type`, `metadata_data` (bytes) |
+| Pending write: `langgraph_writes/{id}` | `task_id`, `idx`, `channel`, `task_path`, `value_type`, `value_data` (bytes, absent when chunked), `value_size`, `chunk_count`, `chunk_sha256` (only when chunked) |
 | Chunk: `langgraph_chunks/{id}` | `data` (bytes) |
 
 `checkpoint_type`, `metadata_type` and `value_type` are the type tags returned
@@ -57,11 +57,21 @@ UTF-8 bytes. When a checkpoint document or a pending write document would be
 larger than 900,000 bytes with its payload inline, the payload is split into
 `langgraph_chunks` documents of at most 900,000 bytes:
 
-- checkpoint payload: `cp_000000`, `cp_000001`, ...
-- pending write value: `{write document id}_000000`, ...
+- checkpoint payload: `cp_{sha256}_000000`, `cp_{sha256}_000001`, ...
+- pending write value: `{write document id}_{sha256}_000000`, ...
 
-`chunk_count` on the owning document says how many chunks to read. A missing
-chunk raises `RuntimeError` on read instead of returning partial state.
+`{sha256}` is the SHA-256 of the whole serialized value, in hex. The owning
+document stores it as `chunk_sha256` next to `chunk_count`, and a read fetches
+exactly the chunks that those two fields name. A missing chunk raises
+`RuntimeError` on read instead of returning partial state.
+
+The hash is in the name so that concurrent writers cannot damage a value. Two
+writers that store different values for the same checkpoint or pending write
+never write the same chunk document, and two that store the same value write
+the same bytes. Whichever owning document is committed names the chunks of
+one value, and all of them. The chunks of a value that lost, or that was
+replaced later, are named by nothing any more; they stay until their
+checkpoint is deleted.
 
 Writes are sent in batches of at most 500 documents and about 8 MB by the same
 count, in order, and the checkpoint document is always the last one. A
@@ -297,10 +307,10 @@ either end are ignored.
   `DeltaChannel`.
 - `prune` with `"keep_latest"` and `delete_for_runs` do not remove chunks left
   behind by a `put` that failed part way. `delete_thread` does.
-- Two writers that store the same regular pending write at the same moment
-  are kept apart only when the write goes out in one commit. When its chunks
-  take several commits (a value over about 8 MB, or several large values in
-  one call), the stored chunks may come from both writers.
+- Chunks that no document names any more are not cleaned up on their own.
+  They come from a pending write that lost to another writer, a value that
+  was replaced, or a write that failed part way, and they go away when their
+  checkpoint is deleted.
 
 ## Costs to know about
 

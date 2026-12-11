@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import sys
 import uuid
 from collections.abc import AsyncIterator
@@ -348,13 +349,34 @@ def test_one_document_per_checkpoint_and_per_write(api: _Api) -> None:
     assert api.get_tuple(_config("other-thread")) is None
 
 
+def _chunk_paths(store: FakeFirestore, cp_path: Path, owner: str) -> List[Path]:
+    """Paths of the stored chunks of a checkpoint (`cp`) or of a write, in order."""
+    chunks: Path = (*cp_path, CHUNKS_COLLECTION)
+    return sorted(
+        path
+        for path in store.docs
+        if path[:-1] == chunks and path[-1].startswith(f"{owner}_")
+    )
+
+
 def test_large_values_are_split_across_documents(api: _Api) -> None:
     big = b"x" * (5 * MAX_DOCUMENT_BYTES // 2)
     stored = api.put(_config(), _checkpoint("cp-1", {"blob": big, "small": 1}))
-    document = api.store.docs[_cp_path("t1", "", "cp-1")]
+    cp_path = _cp_path("t1", "", "cp-1")
+    document = api.store.docs[cp_path]
     assert document["chunk_count"] == 3
     assert "checkpoint_data" not in document
     assert api.store.commits == 1
+
+    # The chunks are named after the SHA-256 of the value they hold together.
+    chunk_paths = _chunk_paths(api.store, cp_path, "cp")
+    payload = b"".join(api.store.docs[path]["data"] for path in chunk_paths)
+    sha256 = hashlib.sha256(payload).hexdigest()
+    assert document["chunk_sha256"] == sha256
+    assert len(payload) == document["checkpoint_size"]
+    assert [path[-1] for path in chunk_paths] == [
+        f"cp_{sha256}_{index:06d}" for index in range(3)
+    ]
 
     api.put_writes(stored, [("blob", big), ("small", 2)], "task-1")
     assert all(
@@ -400,17 +422,37 @@ def test_interrupted_put_leaves_no_visible_checkpoint(api: _Api) -> None:
     assert not api.store.docs
 
 
+def test_a_large_value_can_be_stored_again_after_a_failed_attempt(api: _Api) -> None:
+    big = b"x" * (MAX_REQUEST_BYTES + MAX_DOCUMENT_BYTES)
+    api.store.fail_commit_at = 2
+    with pytest.raises(RuntimeError, match="injected commit failure"):
+        api.put(_config(), _checkpoint("cp-1", {"blob": big}))
+    # The chunks of the first commit are there. Storing the same checkpoint
+    # again writes the same chunks over them.
+    stored = api.put(_config(), _checkpoint("cp-1", {"blob": big}))
+    assert api.must_get(stored).checkpoint["channel_values"] == {"blob": big}
+
+    api.store.fail_commit_at = api.store.commits + 2
+    with pytest.raises(RuntimeError, match="injected commit failure"):
+        api.put_writes(stored, [("blob", big)], "task-1")
+    assert api.must_get(stored).pending_writes == []
+    api.put_writes(stored, [("blob", big)], "task-1")
+    assert api.must_get(stored).pending_writes == [("task-1", "blob", big)]
+
+
 def test_missing_chunk_is_an_error(api: _Api) -> None:
     big = b"x" * (5 * MAX_DOCUMENT_BYTES // 2)
     stored = api.put(_config(), _checkpoint("cp-1", {"blob": big}))
     api.put_writes(stored, [("blob", big)], "task-1")
-    chunks: Path = (*_cp_path("t1", "", "cp-1"), CHUNKS_COLLECTION)
+    cp_path = _cp_path("t1", "", "cp-1")
 
-    del api.store.docs[(*chunks, f"{_encode_write_id('task-1', 0)}_000001")]
+    del api.store.docs[
+        _chunk_paths(api.store, cp_path, _encode_write_id("task-1", 0))[1]
+    ]
     with pytest.raises(RuntimeError, match="Pending write .* is incomplete"):
         api.get_tuple(stored)
 
-    del api.store.docs[(*chunks, "cp_000001")]
+    del api.store.docs[_chunk_paths(api.store, cp_path, "cp")[1]]
     with pytest.raises(RuntimeError, match="Checkpoint 'cp-1' is incomplete"):
         api.get_tuple(stored)
 

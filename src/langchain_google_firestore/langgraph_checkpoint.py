@@ -36,6 +36,7 @@ from langgraph.checkpoint.base import (
 
 from .common import async_client_with_user_agent, client_with_user_agent
 from .langgraph_checkpoint_utils import (
+    _CHECKPOINT_CHUNKS,
     _CREATE_REJECTED,
     _MAX_INLINE_BYTES,
     CHECKPOINTS_COLLECTION,
@@ -48,9 +49,9 @@ from .langgraph_checkpoint_utils import (
     _AsyncBatchWriter,
     _BatchWriter,
     _build_checkpoint_tuple,
-    _checkpoint_chunk_refs,
     _checkpoint_ids,
     _checkpoint_page_query,
+    _chunk_docs,
     _decode_pending_writes,
     _document_bytes,
     _encode_doc_id,
@@ -75,8 +76,7 @@ from .langgraph_checkpoint_utils import (
     _run_id_list,
     _run_queries,
     _RunDeletion,
-    _split_chunks,
-    _write_chunk_refs,
+    _stored_chunk_refs,
     _write_once_refs,
     _WriteEntry,
 )
@@ -104,7 +104,9 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     A value that would not fit in a single Firestore document (1 MiB) is split
     across `langgraph_chunks` documents and reassembled on read. The checkpoint
     document is always written last, so a checkpoint is never visible before
-    all of its chunks are stored.
+    all of its chunks are stored. Chunk documents are named after the SHA-256
+    of their value, so two writers of the same checkpoint or pending write
+    cannot mix their chunks.
 
     No documents are written for threads or namespaces; they exist only as
     path segments.
@@ -284,10 +286,10 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         if _document_bytes(cp_ref, inline) <= _MAX_INLINE_BYTES:
             document = inline
         else:
-            chunks = _split_chunks(payload)
-            document["chunk_count"] = len(chunks)
-            for ref, chunk in zip(_checkpoint_chunk_refs(cp_ref, len(chunks)), chunks):
-                ops.append(("set", ref, {"data": chunk}))
+            sha256, chunk_docs = _chunk_docs(cp_ref, _CHECKPOINT_CHUNKS, payload)
+            document["chunk_count"] = len(chunk_docs)
+            document["chunk_sha256"] = sha256
+            ops.extend(("set", ref, chunk) for ref, chunk in chunk_docs)
         ops.append(("set", cp_ref, document))
 
         stored_config: RunnableConfig = {
@@ -336,12 +338,9 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
             if _document_bytes(write_ref, inline) <= _MAX_INLINE_BYTES:
                 document = inline
             else:
-                chunks = _split_chunks(value_data)
-                document["chunk_count"] = len(chunks)
-                refs = _write_chunk_refs(cp_ref, write_doc_id, len(chunks))
-                chunk_docs = [
-                    (ref, {"data": chunk}) for ref, chunk in zip(refs, chunks)
-                ]
+                sha256, chunk_docs = _chunk_docs(cp_ref, write_doc_id, value_data)
+                document["chunk_count"] = len(chunk_docs)
+                document["chunk_sha256"] = sha256
             entries.append((write_idx >= 0, write_ref, document, chunk_docs))
         return entries
 
@@ -379,10 +378,9 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     def _payload_sync(self, snapshot: Any) -> bytes:
         """Read the serialized checkpoint that a checkpoint document describes."""
         data = snapshot.to_dict() or {}
-        count = data.get("chunk_count", 0)
-        if not count:
+        refs = _stored_chunk_refs(snapshot.reference, _CHECKPOINT_CHUNKS, data)
+        if not refs:
             return data["checkpoint_data"]
-        refs = _checkpoint_chunk_refs(snapshot.reference, count)
         return _join_chunks(
             refs,
             self._fetch_chunks_sync(refs),
@@ -534,17 +532,16 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     ) -> None:
         """Store a task's pending writes.
 
-        A regular write is stored once: storing it again keeps the first value.
-        Two callers that store it at the same moment are kept apart as long as
-        the write goes out in one commit. Writes to the special channels
-        (errors, interrupts, ...) are replaced.
+        A regular write is stored once: storing it again keeps the first value,
+        also when two callers store it at the same moment. Writes to the
+        special channels (errors, interrupts, ...) are replaced.
         """
         if not writes:
             return
         entries = self._write_entries(self.client, config, writes, task_id, task_path)
         once_refs, chunked = _write_once_refs(entries)
-        # Chunks are stored before their write document and would overwrite
-        # those of a value that is already stored, so look that up first.
+        # A value in chunks is large: look up whether its write is stored
+        # before sending it.
         stored = self._stored_ids_sync(once_refs) if chunked else set()
         while True:
             writer = _BatchWriter(self.client)
@@ -794,10 +791,9 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     async def _payload_async(self, snapshot: Any) -> bytes:
         """Read the serialized checkpoint that a checkpoint document describes."""
         data = snapshot.to_dict() or {}
-        count = data.get("chunk_count", 0)
-        if not count:
+        refs = _stored_chunk_refs(snapshot.reference, _CHECKPOINT_CHUNKS, data)
+        if not refs:
             return data["checkpoint_data"]
-        refs = _checkpoint_chunk_refs(snapshot.reference, count)
         return _join_chunks(
             refs,
             await self._fetch_chunks_async(refs),

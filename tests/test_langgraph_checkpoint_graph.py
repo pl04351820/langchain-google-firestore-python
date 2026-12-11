@@ -37,7 +37,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send, interrupt
 
 from langchain_google_firestore import FirestoreCheckpointSaver
-from langchain_google_firestore.langgraph_checkpoint import (
+from langchain_google_firestore.langgraph_checkpoint_utils import (
     CHECKPOINTS_COLLECTION,
     WRITES_COLLECTION,
 )

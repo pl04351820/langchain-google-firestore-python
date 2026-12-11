@@ -32,8 +32,8 @@ checkpoints of the same thread also write.
 
 | Document | Fields |
 |---|---|
-| Checkpoint: `langgraph_checkpoints/{checkpoint_id}` | `thread_id`, `checkpoint_ns`, `checkpoint_id`, `parent_checkpoint_id`, `run_id` (only when the metadata has one), `checkpoint_type`, `checkpoint_data` (bytes, absent when chunked), `checkpoint_size`, `chunk_count`, `metadata_type`, `metadata_data` (bytes) |
-| Pending write: `langgraph_writes/{id}` | `task_id`, `idx`, `channel`, `task_path`, `value_type`, `value_data` (bytes, absent when chunked), `value_size`, `chunk_count` |
+| Checkpoint: `langgraph_checkpoints/{checkpoint_id}` | `thread_id`, `checkpoint_ns`, `checkpoint_id`, `parent_checkpoint_id`, `run_id` (only when the metadata has one), `checkpoint_type`, `checkpoint_data` (bytes, absent when chunked), `checkpoint_size`, `chunk_count`, `chunk_sha256` (only when chunked), `metadata_type`, `metadata_data` (bytes) |
+| Pending write: `langgraph_writes/{id}` | `task_id`, `idx`, `channel`, `task_path`, `value_type`, `value_data` (bytes, absent when chunked), `value_size`, `chunk_count`, `chunk_sha256` (only when chunked) |
 | Chunk: `langgraph_chunks/{id}` | `data` (bytes) |
 
 `checkpoint_type`, `metadata_type` and `value_type` are the type tags returned
@@ -51,24 +51,36 @@ LangGraph's special channels use the fixed negative indexes from
 
 ## Values larger than one document
 
-Firestore limits a document to 1 MiB. When a serialized checkpoint (together
-with its metadata) or a pending write value is larger than 900,000 bytes, the
-bytes are split into `langgraph_chunks` documents of at most 900,000 bytes:
+Firestore limits a document to 1 MiB. The saver counts a document the way
+Firestore does: its name, its field names and every value, with strings in
+UTF-8 bytes. When a checkpoint document or a pending write document would be
+larger than 900,000 bytes with its payload inline, the payload is split into
+`langgraph_chunks` documents of at most 900,000 bytes:
 
-- checkpoint payload: `cp_000000`, `cp_000001`, ...
-- pending write value: `{write document id}_000000`, ...
+- checkpoint payload: `cp_{sha256}_000000`, `cp_{sha256}_000001`, ...
+- pending write value: `{write document id}_{sha256}_000000`, ...
 
-`chunk_count` on the owning document says how many chunks to read. A missing
-chunk raises `RuntimeError` on read instead of returning partial state.
+`{sha256}` is the SHA-256 of the whole serialized value, in hex. The owning
+document stores it as `chunk_sha256` next to `chunk_count`, and a read fetches
+exactly the chunks that those two fields name. A missing chunk raises
+`RuntimeError` on read instead of returning partial state.
 
-Writes are sent in batches of at most 500 documents and about 8 MB, in order,
-and the checkpoint document is always the last one. A checkpoint that needs
-several batches is not visible until the last batch commits. If a `put` fails
-part way, the chunks already written stay behind without a checkpoint
-document; `delete_thread` removes them.
+The hash is in the name so that concurrent writers cannot damage a value. Two
+writers that store different values for the same checkpoint or pending write
+never write the same chunk document, and two that store the same value write
+the same bytes. Whichever owning document is committed names the chunks of
+one value, and all of them. The chunks of a value that lost, or that was
+replaced later, are named by nothing any more; they stay until their
+checkpoint is deleted.
 
-Checkpoint metadata is not chunked. Metadata over 900,000 bytes is rejected
-with `ValueError`.
+Writes are sent in batches of at most 500 documents and about 8 MB by the same
+count, in order, and the checkpoint document is always the last one. A
+checkpoint that needs several batches is not visible until the last batch
+commits. If a `put` fails part way, the chunks already written stay behind
+without a checkpoint document; `delete_thread` removes them.
+
+Checkpoint metadata is not chunked. A checkpoint whose metadata and IDs alone
+take more than 900,000 bytes is rejected with `ValueError`.
 
 ## Document IDs
 
@@ -93,23 +105,37 @@ The raw values are also stored as fields on the checkpoint document, so
 nothing is ever decoded from a document ID. `thread_id` is converted with
 `str()` first.
 
+## Checkpoint IDs must sort by time
+
+The saver takes the checkpoint with the greatest `checkpoint_id` in a
+namespace as the latest one, and compares IDs as strings. `get_tuple` without
+an ID, the order of `list` and its `before` cursor, `prune` (which deletes
+what sorts before the latest checkpoint) and `delete_for_runs` (which looks at
+what sorts after a deleted one) all rely on it.
+
+LangGraph gives checkpoints UUIDv6 IDs, which sort by creation time. A
+checkpoint stored with another kind of ID has to sort the same way, or these
+methods pick the wrong checkpoints.
+
 ## Firestore calls per method
 
 | Method | Calls |
 |---|---|
 | `put` | One commit: the chunk documents, if any, then the checkpoint document. More commits only when the payload is over about 8 MB. |
-| `put_writes` | One commit. Regular writes use `create`, so a write that already exists is kept. If the commit is rejected because a write exists, one batch get finds which ones, and one more commit stores the rest. Writes to the special channels are replaced. |
+| `put_writes` | One commit. Regular writes use `create`, so a write that already exists is kept. If the commit is rejected because a write exists, one batch get finds which ones, and one more commit creates the rest; this repeats if another writer stores one of them in between. A regular write over about 900 KB costs that batch get up front, before its chunks are sent. Writes to the special channels are replaced. |
 | `get_tuple` with a checkpoint ID | One document get and one query on `langgraph_writes`. One batch get more for each of the checkpoint and its writes when they are chunked. |
 | `get_tuple` without an ID | Same, with a query (`checkpoint_id` descending, limit 1) instead of the get. |
 | `list` | Queries ordered by `checkpoint_id` descending, 20 checkpoints per page, plus one `langgraph_writes` query per checkpoint returned. `before` and `limit` are applied by the query. |
-| `list` with `filter` | Metadata is opaque, so the filter runs on the client: a metadata-only scan of the namespace, 100 checkpoints per page, then one get per match. |
+| `list` with `filter` | Metadata is opaque, so the filter runs on the client: a metadata-only scan of the namespace, 100 checkpoints per page, then batch gets of the matches, at most 20 at a time. |
 | `delete_thread` | Lists the namespaces, then per namespace a key-only query for its checkpoints and, per checkpoint, key-only queries for its chunks and writes. Deletes are batched. |
 | `copy_thread` | Lists the namespaces, pages through each one's checkpoints, and reads each checkpoint's chunks and writes. Writes are batched, each checkpoint document after its parts. |
 | `prune` with `"keep_latest"` | Lists the namespaces and reads the latest checkpoint of each. Then, per namespace it keeps, one query for the IDs of the older checkpoints and, per checkpoint deleted, key-only queries for its chunks and writes. Deletes are batched. |
 | `prune` with `"delete"` | Same as `delete_thread`, once per thread. |
 | `delete_for_runs` | One collection group query on `run_id` per 30 run IDs. Then, per namespace that has a match, one query for the parent and metadata of the checkpoints stored after the oldest match, and per checkpoint deleted, key-only queries for its chunks and writes. Deletes are batched. |
 
-`list` without a thread ID walks every thread in the collection.
+`list` without a thread ID walks every thread in the collection, one thread at
+a time as the results are consumed. With only a synchronous client, `alist`
+also fetches one checkpoint at a time, in a worker thread.
 
 ## Pruning and deleting runs
 
@@ -139,7 +165,20 @@ with no parent. The call is refused with `NotImplementedError`, and deletes
 nothing, when a later checkpoint that stays rebuilds a `DeltaChannel` value
 from older checkpoints. Deleting the latest runs of a thread is never refused.
 
-Neither method is a transaction. One that fails part way can be run again.
+Neither method is a transaction. A checkpoint is deleted parts first: its
+chunks and pending writes, then its document, in as many commits as that
+takes. The document is how a later call finds the checkpoint, so a call that
+stops part way can be run again and finishes the job. Until then the
+checkpoint is still listed with some of its parts missing: reading it raises
+`RuntimeError` when chunks are gone, and returns fewer pending writes when
+only writes are gone.
+
+Run one of `prune`, `delete_for_runs` and `delete_thread` on a thread at a
+time. The first two clear `parent_checkpoint_id` with an update, and Firestore
+rejects an update of a document that another call has deleted in the
+meantime. The call then stops with `NotFound` and can be run again. The update
+is deliberate: a merge would bring the deleted checkpoint back as a document
+with that one field.
 
 ## Indexes
 
@@ -184,7 +223,58 @@ A collection group query reads every collection named
 under a different `collection` are skipped on the client.
 
 The payload fields (`checkpoint_data`, `metadata_data`, `value_data`, `data`)
-are never queried, so they can be exempted from indexing.
+are never queried. A Standard edition database still indexes each of them
+twice by default, ascending and descending, on up to the first 1,500 bytes of
+the value. Exempt them to save that index storage and write work:
+
+```bash
+gcloud firestore indexes fields update checkpoint_data \
+    --collection-group=langgraph_checkpoints --disable-indexes
+gcloud firestore indexes fields update metadata_data \
+    --collection-group=langgraph_checkpoints --disable-indexes
+gcloud firestore indexes fields update value_data \
+    --collection-group=langgraph_writes --disable-indexes
+gcloud firestore indexes fields update data \
+    --collection-group=langgraph_chunks --disable-indexes
+```
+
+Add `--database=NAME` for a database other than the default one. With the
+Firebase CLI, the same exemptions go next to the `run_id` entry above:
+
+```json
+{
+  "indexes": [],
+  "fieldOverrides": [
+    {
+      "collectionGroup": "langgraph_checkpoints",
+      "fieldPath": "run_id",
+      "indexes": [
+        {"order": "ASCENDING", "queryScope": "COLLECTION"},
+        {"order": "ASCENDING", "queryScope": "COLLECTION_GROUP"}
+      ]
+    },
+    {
+      "collectionGroup": "langgraph_checkpoints",
+      "fieldPath": "checkpoint_data",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "langgraph_checkpoints",
+      "fieldPath": "metadata_data",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "langgraph_writes",
+      "fieldPath": "value_data",
+      "indexes": []
+    },
+    {"collectionGroup": "langgraph_chunks", "fieldPath": "data", "indexes": []}
+  ]
+}
+```
+
+An Enterprise edition database indexes nothing by default, so it has nothing
+to exempt.
 
 ## Clients
 
@@ -195,6 +285,20 @@ are never queried, so they can be exempted from indexing.
 - Both: each kind of method uses its own client.
 - Neither: default clients are created on first use.
 
+`close()` closes the synchronous client and `aclose()` both clients, but only
+the ones the saver created itself; leaving a `with` or `async with` block on
+the saver does the same. A client passed to the constructor is never closed.
+A saver that has been closed creates a new client when it is used again.
+
+An asynchronous client is tied to the event loop it makes its first call on.
+A saver that creates its own client can serve several `asyncio.run()` calls
+if each of them uses it inside `async with saver:`, which closes the client
+when the run ends. A saver that was given an `async_client` cannot: create one
+saver, with a new client, per run.
+
+A `collection` may be a path such as `tenants/acme/checkpoints`. Slashes at
+either end are ignored.
+
 ## What is not implemented
 
 - There is no expiry. Checkpoints stay until `delete_thread`, `prune` or
@@ -203,6 +307,10 @@ are never queried, so they can be exempted from indexing.
   `DeltaChannel`.
 - `prune` with `"keep_latest"` and `delete_for_runs` do not remove chunks left
   behind by a `put` that failed part way. `delete_thread` does.
+- Chunks that no document names any more are not cleaned up on their own.
+  They come from a pending write that lost to another writer, a value that
+  was replaced, or a write that failed part way, and they go away when their
+  checkpoint is deleted.
 
 ## Costs to know about
 

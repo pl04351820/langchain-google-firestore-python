@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Any, Dict, Optional, TypedDict
 
 import pytest
@@ -177,6 +178,31 @@ def test_put_writes_keeps_the_first_value(collection: str) -> None:
     assert loaded is not None
     writes = {channel: value for _, channel, value in loaded.pending_writes or []}
     assert writes == {"a": 1, "b": 2, "c": 7, ERROR: "second"}
+
+
+def test_concurrent_writers_of_a_large_value_keep_one_whole_value(
+    collection: str,
+) -> None:
+    # Each value takes two commits, so the commits of the two writers can
+    # reach the database in any order.
+    values = [bytes([65 + writer]) * (9 * _MIB) for writer in range(2)]
+    reader = FirestoreCheckpointSaver(collection=collection, client=sync_client())
+    stored = reader.put(_config(uuid.uuid4().hex), _checkpoint("cp-1"), _metadata(), {})
+
+    def store(value: bytes) -> None:
+        saver = FirestoreCheckpointSaver(collection=collection, client=sync_client())
+        saver.put_writes(stored, [("blob", value)], "task-1")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        # Neither writer fails: the slower one finds the write stored.
+        list(pool.map(store, values))
+
+    for _ in range(2):
+        loaded = reader.get_tuple(stored)
+        assert loaded is not None
+        ((task_id, channel, value),) = loaded.pending_writes or []
+        assert (task_id, channel) == ("task-1", "blob")
+        assert value in values
 
 
 @pytest.mark.asyncio

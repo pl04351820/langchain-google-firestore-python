@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import importlib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, List
 
 from .chat_message_history import FirestoreChatMessageHistory
 from .document_loader import FirestoreLoader, FirestoreSaver
@@ -50,9 +50,19 @@ def __getattr__(name: str) -> Any:
     if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     try:
-        return getattr(importlib.import_module(f".{module}", __name__), name)
-    except ImportError as exc:
+        value = getattr(importlib.import_module(f".{module}", __name__), name)
+    except ModuleNotFoundError as exc:
+        # Only a missing LangGraph package means that the extra is not
+        # installed. Any other import error is raised as it is.
+        if (exc.name or "").split(".")[0] != "langgraph":
+            raise
         raise ImportError(
             f"{name} requires the `langgraph` extra. "
             "Install it with: `pip install langchain-google-firestore[langgraph]`"
         ) from exc
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> List[str]:
+    return sorted({*globals(), *_LANGGRAPH_EXPORTS})

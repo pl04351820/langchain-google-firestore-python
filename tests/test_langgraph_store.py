@@ -1167,8 +1167,15 @@ def test_store_is_importable_from_the_package() -> None:
 
 
 def test_package_still_works_without_the_langgraph_extra() -> None:
+    # Forget LangGraph and the module that imports it, then make LangGraph
+    # impossible to import, as it is when the extra is not installed.
     module = "langchain_google_firestore.langgraph_store"
-    with patch.dict(sys.modules, {module: None}):
+    with patch.dict(sys.modules):
+        for name in [name for name in sys.modules if name.startswith("langgraph")]:
+            del sys.modules[name]
+        del sys.modules[module]
+        sys.modules["langgraph"] = None  # type: ignore[assignment]
+
         namespace: Dict[str, Any] = {}
         exec("from langchain_google_firestore import *", namespace)
         assert "FirestoreVectorStore" in namespace

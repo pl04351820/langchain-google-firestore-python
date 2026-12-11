@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import sys
 import uuid
 from collections.abc import AsyncIterator
@@ -39,7 +40,10 @@ from fake_firestore import (
     document_size,
 )
 from google.api_core.exceptions import InvalidArgument, NotFound, ResourceExhausted
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import firestore  # type: ignore
 from google.cloud.firestore_v1.base_query import FieldFilter  # type: ignore
+from grpc.aio import UsageError  # type: ignore[import-untyped]
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import Checkpoint, CheckpointMetadata, CheckpointTuple
 from langgraph.checkpoint.conformance import (  # type: ignore[import-untyped]
@@ -50,17 +54,15 @@ from langgraph.checkpoint.serde.types import ERROR, _DeltaSnapshot
 
 import langchain_google_firestore
 from langchain_google_firestore import FirestoreCheckpointSaver
-from langchain_google_firestore.common import (
-    async_client_with_user_agent,
-    client_with_user_agent,
-)
 from langchain_google_firestore.langgraph_checkpoint import (
+    DEFAULT_COLLECTION,
+    USER_AGENT,
+)
+from langchain_google_firestore.langgraph_checkpoint_utils import (
     CHECKPOINTS_COLLECTION,
     CHUNKS_COLLECTION,
-    DEFAULT_COLLECTION,
     LIST_PAGE_SIZE,
     NAMESPACES_COLLECTION,
-    USER_AGENT,
     WRITE_BATCH_SIZE,
     WRITES_COLLECTION,
     _encode_doc_id,
@@ -343,13 +345,34 @@ def test_one_document_per_checkpoint_and_per_write(api: _Api) -> None:
     assert api.get_tuple(_config("other-thread")) is None
 
 
+def _chunk_paths(store: FakeFirestore, cp_path: Path, owner: str) -> List[Path]:
+    """Paths of the stored chunks of a checkpoint (`cp`) or of a write, in order."""
+    chunks: Path = (*cp_path, CHUNKS_COLLECTION)
+    return sorted(
+        path
+        for path in store.docs
+        if path[:-1] == chunks and path[-1].startswith(f"{owner}_")
+    )
+
+
 def test_large_values_are_split_across_documents(api: _Api) -> None:
     big = b"x" * (5 * MAX_DOCUMENT_BYTES // 2)
     stored = api.put(_config(), _checkpoint("cp-1", {"blob": big, "small": 1}))
-    document = api.store.docs[_cp_path("t1", "", "cp-1")]
+    cp_path = _cp_path("t1", "", "cp-1")
+    document = api.store.docs[cp_path]
     assert document["chunk_count"] == 3
     assert "checkpoint_data" not in document
     assert api.store.commits == 1
+
+    # The chunks are named after the SHA-256 of the value they hold together.
+    chunk_paths = _chunk_paths(api.store, cp_path, "cp")
+    payload = b"".join(api.store.docs[path]["data"] for path in chunk_paths)
+    sha256 = hashlib.sha256(payload).hexdigest()
+    assert document["chunk_sha256"] == sha256
+    assert len(payload) == document["checkpoint_size"]
+    assert [path[-1] for path in chunk_paths] == [
+        f"cp_{sha256}_{index:06d}" for index in range(3)
+    ]
 
     api.put_writes(stored, [("blob", big), ("small", 2)], "task-1")
     assert all(
@@ -395,17 +418,37 @@ def test_interrupted_put_leaves_no_visible_checkpoint(api: _Api) -> None:
     assert not api.store.docs
 
 
+def test_a_large_value_can_be_stored_again_after_a_failed_attempt(api: _Api) -> None:
+    big = b"x" * (MAX_REQUEST_BYTES + MAX_DOCUMENT_BYTES)
+    api.store.fail_commit_at = 2
+    with pytest.raises(RuntimeError, match="injected commit failure"):
+        api.put(_config(), _checkpoint("cp-1", {"blob": big}))
+    # The chunks of the first commit are there. Storing the same checkpoint
+    # again writes the same chunks over them.
+    stored = api.put(_config(), _checkpoint("cp-1", {"blob": big}))
+    assert api.must_get(stored).checkpoint["channel_values"] == {"blob": big}
+
+    api.store.fail_commit_at = api.store.commits + 2
+    with pytest.raises(RuntimeError, match="injected commit failure"):
+        api.put_writes(stored, [("blob", big)], "task-1")
+    assert api.must_get(stored).pending_writes == []
+    api.put_writes(stored, [("blob", big)], "task-1")
+    assert api.must_get(stored).pending_writes == [("task-1", "blob", big)]
+
+
 def test_missing_chunk_is_an_error(api: _Api) -> None:
     big = b"x" * (5 * MAX_DOCUMENT_BYTES // 2)
     stored = api.put(_config(), _checkpoint("cp-1", {"blob": big}))
     api.put_writes(stored, [("blob", big)], "task-1")
-    chunks: Path = (*_cp_path("t1", "", "cp-1"), CHUNKS_COLLECTION)
+    cp_path = _cp_path("t1", "", "cp-1")
 
-    del api.store.docs[(*chunks, f"{_encode_write_id('task-1', 0)}_000001")]
+    del api.store.docs[
+        _chunk_paths(api.store, cp_path, _encode_write_id("task-1", 0))[1]
+    ]
     with pytest.raises(RuntimeError, match="Pending write .* is incomplete"):
         api.get_tuple(stored)
 
-    del api.store.docs[(*chunks, "cp_000001")]
+    del api.store.docs[_chunk_paths(api.store, cp_path, "cp")[1]]
     with pytest.raises(RuntimeError, match="Checkpoint 'cp-1' is incomplete"):
         api.get_tuple(stored)
 
@@ -414,6 +457,32 @@ def test_metadata_that_cannot_fit_is_rejected(api: _Api) -> None:
     with pytest.raises(ValueError, match="metadata"):
         api.put(_config(), _checkpoint("cp-1"), _metadata(note="x" * 1_000_000))
     assert not api.store.docs
+
+
+def test_sizes_count_every_field_in_utf8_bytes(api: _Api) -> None:
+    # 60,000 characters that take 180,000 bytes.
+    wide = "\u9891" * 60_000
+    payload = b"x" * 890_000
+
+    # Next to such a namespace or channel name, the payload no longer fits in
+    # the same document.
+    stored = api.put(_config("t1", wide), _checkpoint("cp-1", {"blob": payload}))
+    api.put_writes(stored, [(wide, payload)], "task-1")
+    assert all(
+        document_size(path, data) <= MAX_DOCUMENT_BYTES
+        for path, data in api.store.docs.items()
+    )
+    loaded = api.must_get(stored)
+    assert loaded.checkpoint["channel_values"] == {"blob": payload}
+    assert loaded.pending_writes == [("task-1", wide, payload)]
+
+    # 120 writes of about 90,000 bytes each, in a third as many characters,
+    # are more than one request may carry.
+    many = [("\u9891" * 30_000 + str(i), i) for i in range(120)]
+    api.store.reset_counters()
+    api.put_writes(stored, many, "task-2")
+    assert api.store.commits == 2
+    assert len(api.must_get(stored).pending_writes or []) == 121
 
 
 def test_thread_id_is_stored_as_a_string(api: _Api) -> None:
@@ -459,9 +528,8 @@ def test_put_writes_keeps_the_first_value(api: _Api) -> None:
     assert writes == {"a": 1, "b": 2, "c": 7, ERROR: "second"}
 
 
-@pytest.mark.parametrize("shape", ["status_mismatch", "resource_exhausted"])
-def test_put_writes_keeps_the_first_value_however_the_rejection_surfaces(
-    api: _Api, shape: str
+def test_put_writes_keeps_the_first_value_when_the_rejection_is_misreported(
+    api: _Api,
 ) -> None:
     big = b"a" * (3 * MAX_DOCUMENT_BYTES // 2)
     stored = api.put(_config(), _checkpoint("cp-1"))
@@ -469,7 +537,7 @@ def test_put_writes_keeps_the_first_value_however_the_rejection_surfaces(
 
     # A real database does not always report a rejected create as
     # AlreadyExists.
-    api.store.precondition_error_shape = shape
+    api.store.precondition_error_shape = "status_mismatch"
     api.put_writes(stored, [("a", 9), ("blob", b"other"), ("c", 7)], "task-1")
     api.put_writes(stored, [("a", 9), ("blob", b"other"), ("c", 8)], "task-1")
 
@@ -480,13 +548,67 @@ def test_put_writes_keeps_the_first_value_however_the_rejection_surfaces(
     ]
 
 
+@pytest.mark.parametrize(
+    "error", [ResourceExhausted("Quota exceeded."), ValueError("not about a create")]
+)
+def test_put_writes_raises_an_error_that_is_not_a_rejected_create(
+    api: _Api, error: Exception
+) -> None:
+    stored = api.put(_config(), _checkpoint("cp-1"))
+    api.put_writes(stored, [("a", 1)], "task-1")
+    before = copy.deepcopy(api.store.docs)
+    api.store.commit_failure = error
+
+    api.store.reset_counters()
+    api.store.fail_commit_at = 1
+    with pytest.raises(type(error)) as raised:
+        api.put_writes(stored, [("b", 2)], "task-2")
+    assert raised.value is error
+    # The write is not sent a second time.
+    assert api.store.commits == 1
+
+    # Writes to the special channels are never created, so nothing is looked
+    # up either.
+    api.store.reset_counters()
+    api.store.fail_commit_at = 1
+    with pytest.raises(type(error)):
+        api.put_writes(stored, [(ERROR, "boom")], "task-2")
+    assert api.store.rpcs == 1
+    assert api.store.docs == before
+
+
+def test_put_writes_keeps_a_write_that_another_writer_stores_meanwhile(
+    api: _Api,
+) -> None:
+    stored = api.put(_config(), _checkpoint("cp-1"))
+    api.put_writes(stored, [("a", 1)], "task-1")
+    racing = FirestoreCheckpointSaver(
+        client=FakeClient(api.store)  # type: ignore[arg-type]
+    )
+
+    def store_c() -> None:
+        racing.put_writes(stored, [("a", 5), ("c", "theirs")], "task-1")
+
+    # Runs right after put_writes has read that only "a" is stored.
+    api.store.after_get_all_hook = store_c
+    api.put_writes(stored, [("a", 9), ("c", "ours")], "task-1")
+
+    assert api.must_get(stored).pending_writes == [
+        ("task-1", "a", 1),
+        ("task-1", "c", "theirs"),
+    ]
+
+
 def test_put_writes_retry_with_large_values(api: _Api) -> None:
     first = b"a" * (3 * MAX_DOCUMENT_BYTES // 2)
     second = b"b" * (5 * MAX_DOCUMENT_BYTES // 2)
     stored = api.put(_config(), _checkpoint("cp-1"))
 
     api.put_writes(stored, [("blob", first)], "task-1")
+    api.store.reset_counters()
     api.put_writes(stored, [("blob", second)], "task-1")
+    # The stored write is found before any chunk of the second value is sent.
+    assert (api.store.rpcs, api.store.commits) == (1, 0)
     assert api.must_get(stored).pending_writes == [("task-1", "blob", first)]
 
     # Chunks left behind by a write that never completed do not block a retry.
@@ -539,6 +661,9 @@ def test_list_pages_limits_and_filters(api: _Api) -> None:
     # The scan reads metadata only; full checkpoints are fetched for matches.
     assert api.store.projected_reads[CHECKPOINTS_COLLECTION] == 45
     assert api.store.reads[CHECKPOINTS_COLLECTION] == len(loops) == 22
+    # One page of metadata, two batch gets for the 22 matches, and one read of
+    # pending writes for each.
+    assert api.store.rpcs == 1 + 2 + 22
 
     api.store.reset_counters()
     newest = api.list(_config(), filter={"source": "input", "step": 44}, limit=1)
@@ -570,6 +695,13 @@ def test_list_across_namespaces_and_threads(api: _Api) -> None:
     ]
     assert sorted(_ids(api.list(None))) == ["cp-a", "cp-b", "cp-c"]
     assert len(api.list(None, limit=2)) == 2
+
+    # Threads are walked as the listing is consumed: the threads, the
+    # namespaces of the first one, its newest checkpoint and the pending
+    # writes of that checkpoint.
+    api.store.reset_counters()
+    assert len(api.list(None, limit=1)) == 1
+    assert api.store.rpcs == 4
 
 
 def test_list_skips_a_checkpoint_deleted_during_the_scan(api: _Api) -> None:
@@ -790,7 +922,9 @@ def test_prune_refuses_threads_that_use_a_delta_channel(api: _Api) -> None:
 def test_prune_with_a_langgraph_that_has_no_delta_channel(api: _Api) -> None:
     # langgraph-checkpoint releases before DeltaChannel have no snapshot type.
     _put_chain(api, "t1", 3)
-    with patch("langchain_google_firestore.langgraph_checkpoint._DeltaSnapshot", None):
+    with patch(
+        "langchain_google_firestore.langgraph_checkpoint_utils._DeltaSnapshot", None
+    ):
         api.prune(["t1"])
     assert _ids(api.list(_config("t1"))) == ["cp-0002"]
 
@@ -837,6 +971,69 @@ def test_prune_can_be_run_again_after_a_failure(api: _Api) -> None:
     api.prune(["t1"])
     assert _stored_checkpoints(api.store) == {_cp_path("t1", "", "cp-0039")}
     assert len(api.store.docs) == 21
+
+
+# ---------------------------------------------------------------------------
+# Deletions that stop part way, or that race
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("method", ["prune", "delete_for_runs"])
+def test_a_deletion_cut_short_fails_loudly_and_can_be_finished(
+    api: _Api, method: str
+) -> None:
+    # A checkpoint in chunks, with more pending writes than one commit deletes.
+    big = b"x" * (3 * MAX_DOCUMENT_BYTES // 2)
+    old = api.put(
+        _config(), _checkpoint("cp-1", {"blob": big}), _metadata(run_id="run-a")
+    )
+    api.put_writes(old, [(f"ch{i}", i) for i in range(WRITE_BATCH_SIZE + 100)], "t-1")
+    api.put(old, _checkpoint("cp-2", {"n": 2}), _metadata(run_id="run-b"))
+
+    def delete() -> None:
+        if method == "prune":
+            api.prune(["t1"])
+        else:
+            api.delete_for_runs(["run-a"])
+
+    api.store.reset_counters()
+    api.store.fail_commit_at = 2
+    with pytest.raises(RuntimeError, match="injected commit failure"):
+        delete()
+
+    # The checkpoint document is deleted last, so the checkpoint is still
+    # there. Its chunks are gone, and reading it says so.
+    assert _cp_path("t1", "", "cp-1") in api.store.docs
+    with pytest.raises(RuntimeError, match="Checkpoint 'cp-1' is incomplete"):
+        api.get_tuple(old)
+    assert api.must_get(_config()).checkpoint["id"] == "cp-2"
+
+    delete()
+    assert set(api.store.docs) == {_cp_path("t1", "", "cp-2")}
+    assert api.must_get(_config()).parent_config is None
+
+
+def test_a_deletion_that_loses_a_race_raises_and_can_be_run_again(api: _Api) -> None:
+    _put_run(api, "t1", "run-a", ["cp-1"])
+    _put_run(api, "t1", "run-b", ["cp-2"], parent="cp-1")
+    child = _cp_path("t1", "", "cp-2")
+
+    # Another call deletes cp-2 right after this one has read that cp-2 is
+    # about to lose its parent.
+    def delete_child() -> None:
+        del api.store.docs[child]
+
+    def after_the_run_query() -> None:
+        api.store.after_query_hook = delete_child
+
+    api.store.after_query_hook = after_the_run_query
+    with pytest.raises(NotFound, match="No document to update"):
+        api.delete_for_runs(["run-a"])
+    # The update did not bring cp-2 back, and nothing else was committed.
+    assert set(api.store.docs) == {_cp_path("t1", "", "cp-1")}
+
+    api.delete_for_runs(["run-a"])
+    assert not api.store.docs
 
 
 # ---------------------------------------------------------------------------
@@ -994,6 +1191,24 @@ def test_sync_only_saver_runs_async_calls_on_the_sync_client() -> None:
         saver.async_client
 
 
+def test_sync_only_saver_lists_lazily_from_async_code() -> None:
+    api = _Api("sync")
+    _put_chain(api, "t1", 45)
+
+    async def newest_two() -> List[str]:
+        ids: List[str] = []
+        async for item in api.saver.alist(_config()):
+            ids.append(item.checkpoint["id"])
+            if len(ids) == 2:
+                break
+        return ids
+
+    api.store.reset_counters()
+    assert asyncio.run(newest_two()) == ["cp-0044", "cp-0043"]
+    # One page of checkpoints, and the pending writes of the two consumed.
+    assert api.store.rpcs == 3
+
+
 def test_both_clients_read_the_same_data() -> None:
     store = FakeFirestore()
     saver = FirestoreCheckpointSaver(
@@ -1034,20 +1249,96 @@ def test_default_clients_are_created_on_first_use() -> None:
         assert saver.async_client._client_info.user_agent == USER_AGENT
 
 
-def test_user_agent_helpers() -> None:
-    sync_client = FakeClient(user_agent="")
-    client_with_user_agent("ua-a", sync_client)  # type: ignore[arg-type]
-    assert sync_client._client_info.user_agent == "ua-a"
-    client_with_user_agent("ua-b", sync_client)  # type: ignore[arg-type]
-    client_with_user_agent("ua-b", sync_client)  # type: ignore[arg-type]
-    assert sync_client._client_info.user_agent == "ua-b ua-a"
+def test_close_closes_only_the_clients_the_saver_created() -> None:
+    own_sync, own_async = FakeClient(), FakeAsyncClient()
+    saver = FirestoreCheckpointSaver(
+        client=own_sync, async_client=own_async  # type: ignore[arg-type]
+    )
+    with saver:
+        pass
+    asyncio.run(saver.aclose())
+    assert not own_sync._transport.closed
+    assert not own_async._transport.closed
+    assert saver.client is own_sync
 
-    async_client = FakeAsyncClient(user_agent="")
-    async_client_with_user_agent("ua-a", async_client)  # type: ignore[arg-type]
-    assert async_client._client_info.user_agent == "ua-a"
-    async_client_with_user_agent("ua-b", async_client)  # type: ignore[arg-type]
-    async_client_with_user_agent("ua-b", async_client)  # type: ignore[arg-type]
-    assert async_client._client_info.user_agent == "ua-b ua-a"
+    with (
+        patch(
+            "langchain_google_firestore.common.firestore.Client",
+            side_effect=lambda **_: FakeClient(),
+        ),
+        patch(
+            "langchain_google_firestore.common.firestore.AsyncClient",
+            side_effect=lambda **_: FakeAsyncClient(),
+        ),
+    ):
+        saver = FirestoreCheckpointSaver()
+        with saver as entered:
+            first = saver.client
+        assert entered is saver
+        assert first._transport.closed  # type: ignore[attr-defined]
+        # The saver stays usable, with a new client.
+        assert saver.client is not first
+
+        async def use() -> Tuple[Any, Any]:
+            async with saver as entered:
+                assert entered is saver
+                return saver.client, saver.async_client
+
+        sync_client, async_client = asyncio.run(use())
+        assert sync_client._transport.closed
+        assert async_client._transport.closed
+        assert saver.async_client is not async_client
+
+
+def test_close_closes_the_grpc_channel_of_a_real_client() -> None:
+    real_sync, real_async = firestore.Client, firestore.AsyncClient
+    offline = {"project": "offline", "credentials": AnonymousCredentials()}
+    with (
+        patch(
+            "langchain_google_firestore.common.firestore.Client",
+            side_effect=lambda **kwargs: real_sync(**offline, **kwargs),
+        ),
+        patch(
+            "langchain_google_firestore.common.firestore.AsyncClient",
+            side_effect=lambda **kwargs: real_async(**offline, **kwargs),
+        ),
+    ):
+        saver = FirestoreCheckpointSaver()
+        # A client that made no call has no channel yet.
+        unused = saver.client
+        saver.close()
+        assert saver.client is not unused
+
+        client = saver.client
+        client._firestore_api  # opens the channel, as the first call does
+        saver.close()
+        with pytest.raises(ValueError, match="(?i)closed"):
+            client.collection("c").document("d").get()
+
+        async def use_and_close() -> None:
+            unused_async = saver.async_client
+            await saver.aclose()
+            assert saver.async_client is not unused_async
+
+            async_client = saver.async_client
+            async_client._firestore_api
+            await saver.aclose()
+            with pytest.raises(UsageError, match="(?i)closed"):
+                await async_client.collection("c").document("d").get()
+
+        asyncio.run(use_and_close())
+
+
+def test_slashes_around_the_collection_name_are_ignored(api: _Api) -> None:
+    _put_run(api, "t1", "run-a", ["cp-1"])
+    slashed = FirestoreCheckpointSaver(
+        collection=f"/{DEFAULT_COLLECTION}/",
+        client=FakeClient(api.store),  # type: ignore[arg-type]
+    )
+    assert slashed.collection_name == DEFAULT_COLLECTION
+    assert slashed.get_tuple(_config()) is not None
+    slashed.delete_for_runs(["run-a"])
+    assert not api.store.docs
 
 
 # ---------------------------------------------------------------------------
@@ -1128,8 +1419,17 @@ def test_fake_enforces_firestore_write_and_query_rules() -> None:
 
 
 def test_checkpointer_is_importable_from_the_package() -> None:
+    # Before its first use the class is listed, but not loaded.
+    vars(langchain_google_firestore).pop("FirestoreCheckpointSaver", None)
+    assert "FirestoreCheckpointSaver" in dir(langchain_google_firestore)
+    assert "FirestoreVectorStore" in dir(langchain_google_firestore)
+
     assert (
         langchain_google_firestore.FirestoreCheckpointSaver is FirestoreCheckpointSaver
+    )
+    # Once loaded, the class is an ordinary attribute of the package.
+    assert vars(langchain_google_firestore)["FirestoreCheckpointSaver"] is (
+        FirestoreCheckpointSaver
     )
     assert "FirestoreCheckpointSaver" not in langchain_google_firestore.__all__
     with pytest.raises(AttributeError):
@@ -1137,8 +1437,15 @@ def test_checkpointer_is_importable_from_the_package() -> None:
 
 
 def test_package_still_works_without_the_langgraph_extra() -> None:
+    # Forget LangGraph and the module that imports it, then make LangGraph
+    # impossible to import, as it is when the extra is not installed.
     module = "langchain_google_firestore.langgraph_checkpoint"
-    with patch.dict(sys.modules, {module: None}):
+    with patch.dict(sys.modules):
+        for name in [name for name in sys.modules if name.startswith("langgraph")]:
+            del sys.modules[name]
+        del sys.modules[module]
+        sys.modules["langgraph"] = None  # type: ignore[assignment]
+
         namespace: Dict[str, Any] = {}
         exec("from langchain_google_firestore import *", namespace)
         assert "FirestoreVectorStore" in namespace
@@ -1147,3 +1454,12 @@ def test_package_still_works_without_the_langgraph_extra() -> None:
             ImportError, match=r"langchain-google-firestore\[langgraph\]"
         ):
             langchain_google_firestore.__getattr__("FirestoreCheckpointSaver")
+
+
+def test_another_import_error_is_not_blamed_on_the_extra() -> None:
+    module = "langchain_google_firestore.langgraph_checkpoint"
+    with patch.dict(sys.modules, {module: None}):
+        with pytest.raises(ImportError) as raised:
+            langchain_google_firestore.__getattr__("FirestoreCheckpointSaver")
+    assert "extra" not in str(raised.value)
+    assert raised.value.name == module

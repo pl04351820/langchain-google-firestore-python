@@ -133,11 +133,17 @@ class FakeFirestore:
         self._clock = datetime.now(timezone.utc)
         self.commit_log: List[List[Path]] = []
         self.fail_commit_at: Optional[int] = None
+        # What the commit numbered `fail_commit_at` raises.
+        self.commit_failure: Exception = RuntimeError("injected commit failure")
         # How a failed precondition reaches the caller: None for Firestore's
         # own error, or "status_mismatch" or "resource_exhausted" for the
         # other ways it can surface; see `_precondition_error`.
         self.precondition_error_shape: Optional[str] = None
         self.after_query_hook: Optional[Callable[[], None]] = None
+        self.after_get_all_hook: Optional[Callable[[], None]] = None
+        # Called before every round trip; a test can block in it to decide
+        # the order in which concurrent callers reach Firestore.
+        self.before_rpc_hook: Optional[Callable[[], None]] = None
         # (collection ID, filtered fields) of every collection group query.
         self.group_queries: List[Tuple[str, Tuple[str, ...]]] = []
         # How many neighbours each nearest-neighbour query asked for.
@@ -159,6 +165,12 @@ class FakeFirestore:
         )
         return self._clock
 
+    def begin_rpc(self) -> None:
+        """Count one round trip, once `before_rpc_hook` lets it start."""
+        if self.before_rpc_hook is not None:
+            self.before_rpc_hook()
+        self.rpcs += 1
+
     # -- reads -------------------------------------------------------------
 
     def get(self, path: Path) -> Optional[Dict[str, Any]]:
@@ -166,9 +178,18 @@ class FakeFirestore:
         data = self.docs.get(path)
         return copy.deepcopy(data) if data is not None else None
 
+    def get_all(self, paths: Sequence[Path]) -> List[Optional[Dict[str, Any]]]:
+        """Read several documents in one round trip."""
+        self.begin_rpc()
+        found = [self.get(path) for path in paths]
+        hook, self.after_get_all_hook = self.after_get_all_hook, None
+        if hook is not None:
+            hook()
+        return found
+
     def list_ids(self, col_path: Path) -> List[str]:
         """IDs under a collection, including documents that only have children."""
-        self.rpcs += 1
+        self.begin_rpc()
         depth = len(col_path)
         response_bytes = sum(
             document_size(path, data)
@@ -198,7 +219,7 @@ class FakeFirestore:
         offset: int = 0,
     ) -> List[Tuple[Path, Dict[str, Any]]]:
         """Run a query on one collection, or on every collection with its ID."""
-        self.rpcs += 1
+        self.begin_rpc()
         depth = len(col_path)
         for flt in filters:
             if flt.op_string == "in" and not 0 < len(flt.value) <= MAX_IN_VALUES:
@@ -266,10 +287,10 @@ class FakeFirestore:
         return error
 
     def commit(self, ops: Sequence[_BatchOp]) -> None:
-        self.rpcs += 1
+        self.begin_rpc()
         self.commits += 1
         if self.fail_commit_at is not None and self.commits == self.fail_commit_at:
-            raise RuntimeError("injected commit failure")
+            raise self.commit_failure
 
         request_bytes = 0
         created: set = set()
@@ -530,7 +551,7 @@ class FakeDocumentRef:
         return FakeCollectionRef(self._store, (*self._path, name))
 
     def get(self) -> FakeSnapshot:
-        self._store.rpcs += 1
+        self._store.begin_rpc()
         return _snapshot(self, self._store.get(self._path))
 
 
@@ -556,12 +577,28 @@ class FakeBatch:
         self._store.commit(self._ops)
 
 
+class FakeTransport:
+    """Stands for the gRPC transport that a client opens on its first call."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeAsyncTransport(FakeTransport):
+    async def close(self) -> None:  # type: ignore[override]
+        self.closed = True
+
+
 class FakeClient:
     def __init__(
         self, store: Optional[FakeFirestore] = None, user_agent: str = ""
     ) -> None:
         self.store = store if store is not None else FakeFirestore()
         self._client_info = SimpleNamespace(user_agent=user_agent)
+        self._transport = FakeTransport()
 
     def collection(self, name: str) -> FakeCollectionRef:
         return FakeCollectionRef(self.store, tuple(name.split("/")))
@@ -573,9 +610,11 @@ class FakeClient:
         return FakeBatch(self.store)
 
     def get_all(self, refs: Iterable[FakeDocumentRef]) -> Iterator[FakeSnapshot]:
-        self.store.rpcs += 1
-        for ref in refs:
-            yield _snapshot(ref, self.store.get(ref._path))
+        # Firestore returns the documents of a batch get in no particular order.
+        refs = list(refs)[::-1]
+        found = self.store.get_all([ref._path for ref in refs])
+        for ref, data in zip(refs, found):
+            yield _snapshot(ref, data)
 
 
 # -- asynchronous facade ---------------------------------------------------
@@ -639,7 +678,7 @@ class FakeAsyncDocumentRef:
         return FakeAsyncCollectionRef(self._store, (*self._path, name))
 
     async def get(self) -> FakeSnapshot:
-        self._store.rpcs += 1
+        self._store.begin_rpc()
         return _snapshot(self, self._store.get(self._path))
 
 
@@ -654,6 +693,7 @@ class FakeAsyncClient:
     ) -> None:
         self.store = store if store is not None else FakeFirestore()
         self._client_info = SimpleNamespace(user_agent=user_agent)
+        self._transport = FakeAsyncTransport()
 
     def collection(self, name: str) -> FakeAsyncCollectionRef:
         return FakeAsyncCollectionRef(self.store, tuple(name.split("/")))
@@ -667,6 +707,7 @@ class FakeAsyncClient:
     async def get_all(
         self, refs: Iterable[FakeAsyncDocumentRef]
     ) -> AsyncIterator[FakeSnapshot]:
-        self.store.rpcs += 1
-        for ref in refs:
-            yield _snapshot(ref, self.store.get(ref._path))
+        refs = list(refs)[::-1]
+        found = self.store.get_all([ref._path for ref in refs])
+        for ref, data in zip(refs, found):
+            yield _snapshot(ref, data)

@@ -458,7 +458,12 @@ _FILTERED: Dict[str, Dict[str, Any]] = {
         "flag": None,
     },
     "c": {"kind": "task", "score": "9", "title": "cherry", "done": True},
-    "d": {"kind": "task", "count": 1, "flags": [True, 0]},
+    "d": {
+        "kind": "task",
+        "count": 1,
+        "flags": [True, 0],
+        "opts": {"retries": 1, "strict": False},
+    },
 }
 
 
@@ -506,6 +511,9 @@ _FILTERED: Dict[str, Dict[str, Any]] = {
         ({"flags": {"$eq": [True, 0]}}, "d"),
         ({"flags": {"$eq": [1, 0]}}, ""),
         ({"flags": {"$eq": [True]}}, ""),
+        ({"opts": {"$eq": {"retries": 1, "strict": False}}}, "d"),
+        ({"opts": {"$eq": {"retries": True, "strict": False}}}, ""),
+        ({"opts": {"$ne": {"retries": 1, "strict": 0}}}, "abcd"),
         # `$eq` compares whole values, where a plain map asks for a subset.
         ({"meta": {"$eq": {"lang": "fr"}}}, "b"),
         ({"meta": {"$eq": {"lang": "en"}}}, ""),
@@ -988,7 +996,13 @@ def test_a_batch_is_split_by_the_size_of_its_values_in_utf8_bytes(
     nested = {"parts": [{"text": wide[:20_000]}, wide[:10_000]]}
     api.batch([PutOp(("nested",), f"k{i:03d}", nested) for i in range(120)])
     assert api.backend.commits == 2
-    assert len(api.search((), limit=1000)) == 240
+
+    api.backend.reset_counters()
+    # The names of fields count too: 90 names of 1,000 bytes are 90,000 bytes.
+    named = {f"{i:02d}".ljust(1000, "k"): i for i in range(90)}
+    api.batch([PutOp(("named",), f"k{i:03d}", named) for i in range(120)])
+    assert api.backend.commits == 2
+    assert len(api.search((), limit=1000)) == 360
 
 
 def test_batch_checks_every_op_before_running_any(
@@ -1207,11 +1221,46 @@ def test_refreshing_an_item_does_not_need_all_of_its_vectors(
         assert api.backend.docs[(VECTORS, vector_id)]["expires_at"] == refreshed
 
 
+def test_refreshing_leaves_the_vectors_of_an_item_that_is_gone(
+    new_store: Callable[..., _Api], clock: _Clock
+) -> None:
+    api = new_store(index=letter_index(["chunks[*]"]))
+    api.put(("n",), "a", {"chunks": ["aaa", "bbb"]}, ttl=10)
+    api.put(("n",), "b", {"chunks": ["ccc"]}, ttl=10)
+    unrefreshed = clock.now + timedelta(minutes=10)
+    clock.advance(minutes=5)
+
+    def delete_a() -> None:
+        del api.backend.docs[(DEFAULT_COLLECTION, "$n!a")]
+
+    # A TTL policy can delete an item before its vectors.
+    api.backend.after_query_hook = delete_a
+    assert _keys(api.search(("n",))) == ["a", "b"]
+    refreshed = clock.now + timedelta(minutes=10)
+    assert api.item_ids() == ["$n!b"]
+    assert _expiry(api, "$n!b") == refreshed
+    expiries = {
+        vector_id: api.backend.docs[(VECTORS, vector_id)]["expires_at"]
+        for vector_id in api.vector_ids()
+    }
+    assert expiries == {
+        "$n!a!0000000": unrefreshed,
+        "$n!a!0000001": unrefreshed,
+        "$n!b!0000000": refreshed,
+    }
+
+
 @pytest.mark.parametrize(
-    "error", [ResourceExhausted("Quota exceeded."), ValueError("not about a document")]
+    "error, rpcs",
+    [
+        # A quota error says nothing about the documents: the read and the
+        # commit, and no look at what is left.
+        (ResourceExhausted("Quota exceeded."), 2),
+        (ValueError("not about a document"), 3),
+    ],
 )
 def test_a_refresh_that_fails_for_another_reason_raises(
-    new_store: Callable[..., _Api], clock: _Clock, error: Exception
+    new_store: Callable[..., _Api], clock: _Clock, error: Exception, rpcs: int
 ) -> None:
     api = new_store()
     api.put(("n",), "a", {}, ttl=10)
@@ -1225,7 +1274,7 @@ def test_a_refresh_that_fails_for_another_reason_raises(
         api.get(("n",), "a")
     assert raised.value is error
     # The refresh is not sent a second time.
-    assert api.backend.commits == 1
+    assert (api.backend.rpcs, api.backend.commits) == (rpcs, 1)
     assert _expiry(api, "$n!a") == before
 
 
@@ -1318,11 +1367,17 @@ def test_sweep_ttl_stops_at_a_page_it_can_delete_nothing_of(
 
 
 @pytest.mark.parametrize(
-    "error",
-    [FailedPrecondition("The database is busy."), ValueError("not about a document")],
+    "error, rpcs",
+    [
+        # A quota error says nothing about the documents: the query and the
+        # commit, and no look at what is left.
+        (ResourceExhausted("Quota exceeded."), 2),
+        (FailedPrecondition("The database is busy."), 3),
+        (ValueError("not about a document"), 3),
+    ],
 )
 def test_a_sweep_that_fails_for_another_reason_raises(
-    new_store: Callable[..., _Api], clock: _Clock, error: Exception
+    new_store: Callable[..., _Api], clock: _Clock, error: Exception, rpcs: int
 ) -> None:
     api = new_store()
     api.put(("n",), "a", {}, ttl=1)
@@ -1335,7 +1390,7 @@ def test_a_sweep_that_fails_for_another_reason_raises(
         api.sweep_ttl()
     assert raised.value is error
     # The delete is not sent a second time.
-    assert api.backend.commits == 1
+    assert (api.backend.rpcs, api.backend.commits) == (rpcs, 1)
     assert api.item_ids() == ["$n!a"]
 
 

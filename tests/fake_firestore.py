@@ -412,12 +412,28 @@ class FakeBatch:
         self._store.commit(self._ops)
 
 
+class FakeTransport:
+    """Stands for the gRPC transport that a client opens on its first call."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeAsyncTransport(FakeTransport):
+    async def close(self) -> None:  # type: ignore[override]
+        self.closed = True
+
+
 class FakeClient:
     def __init__(
         self, store: Optional[FakeFirestore] = None, user_agent: str = ""
     ) -> None:
         self.store = store if store is not None else FakeFirestore()
         self._client_info = SimpleNamespace(user_agent=user_agent)
+        self._transport = FakeTransport()
 
     def collection(self, name: str) -> FakeCollectionRef:
         return FakeCollectionRef(self.store, tuple(name.split("/")))
@@ -487,6 +503,7 @@ class FakeAsyncClient:
     ) -> None:
         self.store = store if store is not None else FakeFirestore()
         self._client_info = SimpleNamespace(user_agent=user_agent)
+        self._transport = FakeAsyncTransport()
 
     def collection(self, name: str) -> FakeAsyncCollectionRef:
         return FakeAsyncCollectionRef(self.store, tuple(name.split("/")))

@@ -200,6 +200,19 @@ are never queried, so they can be exempted from indexing.
 - Both: each kind of method uses its own client.
 - Neither: default clients are created on first use.
 
+`close()` closes the synchronous client and `aclose()` both clients, but only
+the ones the saver created itself; leaving a `with` or `async with` block on
+the saver does the same. A client passed to the constructor is never closed.
+A saver that has been closed creates a new client when it is used again.
+
+An asynchronous client is tied to the event loop it makes its first call on,
+so one saver cannot be shared between two `asyncio.run()` calls unless it is
+closed in between. `async with saver:` inside each run does that for a saver
+that creates its own client; pass a new `async_client` otherwise.
+
+A `collection` may be a path such as `tenants/acme/checkpoints`. Slashes at
+either end are ignored.
+
 ## What is not implemented
 
 - There is no expiry. Checkpoints stay until `delete_thread`, `prune` or

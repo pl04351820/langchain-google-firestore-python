@@ -39,7 +39,10 @@ from fake_firestore import (
     document_size,
 )
 from google.api_core.exceptions import InvalidArgument, NotFound, ResourceExhausted
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import firestore  # type: ignore
 from google.cloud.firestore_v1.base_query import FieldFilter  # type: ignore
+from grpc.aio import UsageError  # type: ignore[import-untyped]
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import Checkpoint, CheckpointMetadata, CheckpointTuple
 from langgraph.checkpoint.conformance import (  # type: ignore[import-untyped]
@@ -1139,6 +1142,98 @@ def test_default_clients_are_created_on_first_use() -> None:
         async_factory.assert_called_once()
         assert saver.client._client_info.user_agent == USER_AGENT
         assert saver.async_client._client_info.user_agent == USER_AGENT
+
+
+def test_close_closes_only_the_clients_the_saver_created() -> None:
+    own_sync, own_async = FakeClient(), FakeAsyncClient()
+    saver = FirestoreCheckpointSaver(
+        client=own_sync, async_client=own_async  # type: ignore[arg-type]
+    )
+    with saver:
+        pass
+    asyncio.run(saver.aclose())
+    assert not own_sync._transport.closed
+    assert not own_async._transport.closed
+    assert saver.client is own_sync
+
+    with (
+        patch(
+            "langchain_google_firestore.common.firestore.Client",
+            side_effect=lambda **_: FakeClient(),
+        ),
+        patch(
+            "langchain_google_firestore.common.firestore.AsyncClient",
+            side_effect=lambda **_: FakeAsyncClient(),
+        ),
+    ):
+        saver = FirestoreCheckpointSaver()
+        with saver as entered:
+            first = saver.client
+        assert entered is saver
+        assert first._transport.closed  # type: ignore[attr-defined]
+        # The saver stays usable, with a new client.
+        assert saver.client is not first
+
+        async def use() -> Tuple[Any, Any]:
+            async with saver as entered:
+                assert entered is saver
+                return saver.client, saver.async_client
+
+        sync_client, async_client = asyncio.run(use())
+        assert sync_client._transport.closed
+        assert async_client._transport.closed
+        assert saver.async_client is not async_client
+
+
+def test_close_closes_the_grpc_channel_of_a_real_client() -> None:
+    real_sync, real_async = firestore.Client, firestore.AsyncClient
+    offline = {"project": "offline", "credentials": AnonymousCredentials()}
+    with (
+        patch(
+            "langchain_google_firestore.common.firestore.Client",
+            side_effect=lambda **kwargs: real_sync(**offline, **kwargs),
+        ),
+        patch(
+            "langchain_google_firestore.common.firestore.AsyncClient",
+            side_effect=lambda **kwargs: real_async(**offline, **kwargs),
+        ),
+    ):
+        saver = FirestoreCheckpointSaver()
+        # A client that made no call has no channel yet.
+        unused = saver.client
+        saver.close()
+        assert saver.client is not unused
+
+        client = saver.client
+        client._firestore_api  # opens the channel, as the first call does
+        saver.close()
+        with pytest.raises(ValueError, match="(?i)closed"):
+            client.collection("c").document("d").get()
+
+        async def use_and_close() -> None:
+            unused_async = saver.async_client
+            await saver.aclose()
+            assert saver.async_client is not unused_async
+
+            async_client = saver.async_client
+            async_client._firestore_api
+            await saver.aclose()
+            with pytest.raises(UsageError, match="(?i)closed"):
+                await async_client.collection("c").document("d").get()
+
+        asyncio.run(use_and_close())
+
+
+def test_slashes_around_the_collection_name_are_ignored(api: _Api) -> None:
+    _put_run(api, "t1", "run-a", ["cp-1"])
+    slashed = FirestoreCheckpointSaver(
+        collection=f"/{DEFAULT_COLLECTION}/",
+        client=FakeClient(api.store),  # type: ignore[arg-type]
+    )
+    assert slashed.collection_name == DEFAULT_COLLECTION
+    assert slashed.get_tuple(_config()) is not None
+    slashed.delete_for_runs(["run-a"])
+    assert not api.store.docs
 
 
 def test_user_agent_helpers() -> None:

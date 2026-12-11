@@ -206,6 +206,15 @@ def _write_once_refs(entries: Sequence[_WriteEntry]) -> Tuple[List[Any], bool]:
     return refs, chunked
 
 
+def _grpc_transport(client: Any) -> Any:
+    """The gRPC transport of a Firestore client, or None before its first call.
+
+    Closing the transport is what closes the channel: the `close` method of a
+    Firestore client only closes an HTTP session that it never opens.
+    """
+    return getattr(client, "_transport", None)
+
+
 def _keys_only(collection: Any) -> Any:
     """Query the documents of a collection without fetching their fields.
 
@@ -659,6 +668,12 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
             `JsonPlusSerializer`.
 
     If neither client is given, default clients are created on first use.
+    `close` and `aclose` close the clients created that way, and so does
+    leaving a `with` or `async with` block on the saver. A client passed to the
+    constructor is never closed.
+
+    An asynchronous client belongs to the event loop it makes its first call
+    on. Use one saver, or at least one `async_client`, per `asyncio.run()`.
     """
 
     def __init__(
@@ -669,7 +684,7 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
         serde: Optional[SerializerProtocol] = None,
     ) -> None:
         super().__init__(serde=serde)
-        self.collection_name = collection
+        self.collection_name = collection.strip("/")
         self._has_sync_client = client is not None
         self._has_async_client = async_client is not None
         self._client: Optional[Client] = (
@@ -710,6 +725,38 @@ class FirestoreCheckpointSaver(BaseCheckpointSaver[str]):
     def _use_sync_in_thread(self) -> bool:
         """Whether async methods should delegate to the sync client."""
         return self._has_sync_client and not self._has_async_client
+
+    def close(self) -> None:
+        """Close the synchronous client, if this saver created it.
+
+        The saver stays usable: it creates a new client when it needs one.
+        """
+        if self._client is not None and not self._has_sync_client:
+            client, self._client = self._client, None
+            transport = _grpc_transport(client)
+            if transport is not None:
+                transport.close()
+
+    async def aclose(self) -> None:
+        """Close the clients that this saver created; see `close`."""
+        if self._async_client is not None and not self._has_async_client:
+            async_client, self._async_client = self._async_client, None
+            transport = _grpc_transport(async_client)
+            if transport is not None:
+                await transport.close()
+        self.close()
+
+    def __enter__(self) -> FirestoreCheckpointSaver:
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+    async def __aenter__(self) -> FirestoreCheckpointSaver:
+        return self
+
+    async def __aexit__(self, *exc_info: Any) -> None:
+        await self.aclose()
 
     def _thread_ref(self, firestore_client: Any, thread_id: str) -> Any:
         return firestore_client.collection(self.collection_name).document(

@@ -139,7 +139,9 @@ Install the optional ``langgraph`` extra to persist LangGraph thread state in Fi
     # graph = builder.compile(checkpointer=checkpointer)
 
 Pass ``client=`` (a ``firestore.Client``) and/or ``async_client=`` (a
-``firestore.AsyncClient``) to choose the project and database.
+``firestore.AsyncClient``) to choose the project and database. Without them the
+checkpointer creates default clients on first use, and ``close()`` /
+``aclose()``, or a ``with`` / ``async with`` block, close those again.
 
 See the `LangGraph Checkpointer Data Model`_ guide for the documents it writes,
 the Firestore calls behind each method, and what is not implemented.

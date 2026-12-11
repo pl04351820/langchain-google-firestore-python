@@ -153,22 +153,31 @@ def _join_chunks(refs: Sequence[Any], chunk_data: Dict[str, bytes], what: str) -
     return b"".join(parts)
 
 
+def _value_bytes(value: Any) -> int:
+    """Size of a field value the way Firestore counts it."""
+    if isinstance(value, bytes):
+        return len(value)
+    if isinstance(value, str):
+        return len(value.encode("utf-8")) + 1
+    if isinstance(value, dict):
+        return sum(
+            len(name.encode("utf-8")) + 1 + _value_bytes(item)
+            for name, item in value.items()
+        )
+    if isinstance(value, Sequence):
+        # A list, or a vector, which is a sequence of numbers.
+        return sum(_value_bytes(item) for item in value)
+    return 8
+
+
 def _document_bytes(ref: Any, data: Optional[Dict[str, Any]]) -> int:
     """Size of a document the way Firestore counts it.
 
-    That is its name, its field names and its values, with strings in UTF-8
-    bytes. A delete has no data and counts as the name alone.
+    That is its name, its field names and its values: strings in UTF-8 bytes,
+    maps and lists by what they hold. A delete has no data and counts as the
+    name alone.
     """
-    size = len(ref.path.encode("utf-8")) + 49
-    for name, value in (data or {}).items():
-        size += len(name.encode("utf-8")) + 1
-        if isinstance(value, bytes):
-            size += len(value)
-        elif isinstance(value, str):
-            size += len(value.encode("utf-8")) + 1
-        else:
-            size += 8
-    return size
+    return len(ref.path.encode("utf-8")) + 49 + _value_bytes(data or {})
 
 
 def _apply_ops(batch: Any, ops: Sequence[_Op]) -> None:

@@ -882,6 +882,23 @@ def test_batch_reads_see_the_store_as_it_was_before_the_batch(
     assert len(api.search(namespace, limit=2000)) == 1 + 100 + 1100
 
 
+def test_a_batch_is_split_by_the_size_of_its_values_in_utf8_bytes(
+    new_store: Callable[..., _Api],
+) -> None:
+    api = new_store()
+    # 30,000 characters that take 90,000 bytes: 120 such values are more
+    # than one request may carry, whether as a string or inside a list.
+    wide = "\u9891" * 30_000
+    api.batch([PutOp(("text",), f"k{i:03d}", {"text": wide}) for i in range(120)])
+    assert api.backend.commits == 2
+
+    api.backend.reset_counters()
+    nested = {"parts": [{"text": wide[:20_000]}, wide[:10_000]]}
+    api.batch([PutOp(("nested",), f"k{i:03d}", nested) for i in range(120)])
+    assert api.backend.commits == 2
+    assert len(api.search((), limit=1000)) == 240
+
+
 def test_batch_checks_every_op_before_running_any(
     new_store: Callable[..., _Api],
 ) -> None:

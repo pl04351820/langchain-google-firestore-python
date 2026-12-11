@@ -64,6 +64,7 @@ from langgraph.store.base import (
 )
 
 from .common import async_client_with_user_agent, client_with_user_agent
+from .langgraph_checkpoint_utils import _AsyncBatchWriter, _BatchWriter
 from .version import __version__
 
 if TYPE_CHECKING:
@@ -73,15 +74,12 @@ USER_AGENT = "langchain-google-firestore-python:store/" + __version__
 DEFAULT_COLLECTION = "LangGraphStore"
 VECTOR_COLLECTION_SUFFIX = "Vectors"
 
-WRITE_BATCH_SIZE = 500
 SCAN_PAGE_SIZE = 100
 NAMESPACE_PAGE_SIZE = 50
 # Firestore's limits on vector search.
 MAX_VECTOR_DIMENSIONS = 2048
 MAX_NEAREST_NEIGHBORS = 1000
 
-# Firestore rejects API requests over 10 MiB.
-_MAX_BATCH_BYTES = 8_000_000
 # A semantic search asks for more neighbours than it returns, because several
 # vectors can belong to one item and some hits are dropped by the filter.
 _NEIGHBOR_FACTOR = 4
@@ -558,80 +556,6 @@ def _tokenized(path: str) -> Any:
 # ---------------------------------------------------------------------------
 
 
-def _op_bytes(data: Optional[Dict[str, Any]]) -> int:
-    """Rough request size of one write, used to keep batches under the limit."""
-    size = 512
-    for value in (data or {}).values():
-        if isinstance(value, Vector):
-            size += 8 * len(value)
-        elif isinstance(value, str):
-            size += len(value)
-        elif isinstance(value, (dict, list)):
-            size += len(json.dumps(value, ensure_ascii=False))
-    return size
-
-
-def _apply(batch: Any, ops: Sequence[_WriteOp]) -> None:
-    for kind, ref, data in ops:
-        if kind == "delete":
-            batch.delete(ref)
-        elif kind == "update":
-            batch.update(ref, data)
-        else:
-            batch.set(ref, data)
-
-
-class _Writer:
-    """Buffers writes and commits them in order, in batches Firestore accepts."""
-
-    def __init__(self, client: Any) -> None:
-        self._client = client
-        self._ops: List[_WriteOp] = []
-        self._bytes = 0
-
-    def _is_full_for(self, data: Optional[Dict[str, Any]]) -> bool:
-        """Whether the buffer has to be committed before one more write."""
-        return bool(self._ops) and (
-            len(self._ops) >= WRITE_BATCH_SIZE
-            or self._bytes + _op_bytes(data) > _MAX_BATCH_BYTES
-        )
-
-    def _buffer(self, kind: str, ref: Any, data: Optional[Dict[str, Any]]) -> None:
-        self._ops.append((kind, ref, data))
-        self._bytes += _op_bytes(data)
-
-    def _take_batch(self) -> Any:
-        batch = self._client.batch()
-        _apply(batch, self._ops)
-        self._ops = []
-        self._bytes = 0
-        return batch
-
-    def add(self, kind: str, ref: Any, data: Optional[Dict[str, Any]] = None) -> None:
-        if self._is_full_for(data):
-            self.flush()
-        self._buffer(kind, ref, data)
-
-    def flush(self) -> None:
-        if self._ops:
-            self._take_batch().commit()
-
-
-class _AsyncWriter(_Writer):
-    """Async counterpart of `_Writer`."""
-
-    async def aadd(
-        self, kind: str, ref: Any, data: Optional[Dict[str, Any]] = None
-    ) -> None:
-        if self._is_full_for(data):
-            await self.aflush()
-        self._buffer(kind, ref, data)
-
-    async def aflush(self) -> None:
-        if self._ops:
-            await self._take_batch().commit()
-
-
 class _PendingPut(NamedTuple):
     """A put or delete, with the texts whose vectors it stores."""
 
@@ -1016,7 +940,7 @@ class FirestoreStore(BaseStore):
             for snapshot in snapshots
             if (snapshot.to_dict() or {}).get("ttl_minutes") is not None
         ]
-        writer = _Writer(self.client)
+        writer = _BatchWriter(self.client)
         try:
             for group in groups:
                 for kind, ref, data in group:
@@ -1028,7 +952,7 @@ class FirestoreStore(BaseStore):
         # An item or one of its vectors was deleted since it was read. Refresh
         # the others one item at a time.
         for group in groups:
-            writer = _Writer(self.client)
+            writer = _BatchWriter(self.client)
             try:
                 for kind, ref, data in group:
                     writer.add(kind, ref, data)
@@ -1052,7 +976,7 @@ class FirestoreStore(BaseStore):
                 texts, self._embeddings.embed_documents(texts)
             )
 
-        writer = _Writer(self.client)
+        writer = _BatchWriter(self.client)
         for put in pending:
             keep = 0
             if put.op.value is None:
@@ -1081,7 +1005,7 @@ class FirestoreStore(BaseStore):
         items, vectors = self._collections(self.client)
         now = _utcnow()
         expired = FieldFilter("expires_at", "<=", now)
-        writer = _Writer(self.client)
+        writer = _BatchWriter(self.client)
         deleted = 0
         for snapshot in list(items.where(filter=expired).select([_NAME]).stream()):
             deleted += 1
@@ -1220,21 +1144,21 @@ class FirestoreStore(BaseStore):
             for snapshot in snapshots
             if (snapshot.to_dict() or {}).get("ttl_minutes") is not None
         ]
-        writer = _AsyncWriter(self.async_client)
+        writer = _AsyncBatchWriter(self.async_client)
         try:
             for group in groups:
                 for kind, ref, data in group:
-                    await writer.aadd(kind, ref, data)
-            await writer.aflush()
+                    await writer.add(kind, ref, data)
+            await writer.flush()
             return
         except _UPDATE_REJECTED:
             pass
         for group in groups:
-            writer = _AsyncWriter(self.async_client)
+            writer = _AsyncBatchWriter(self.async_client)
             try:
                 for kind, ref, data in group:
-                    await writer.aadd(kind, ref, data)
-                await writer.aflush()
+                    await writer.add(kind, ref, data)
+                await writer.flush()
             except _UPDATE_REJECTED:
                 continue
 
@@ -1254,22 +1178,22 @@ class FirestoreStore(BaseStore):
                 texts, await self._embeddings.aembed_documents(texts)
             )
 
-        writer = _AsyncWriter(self.async_client)
+        writer = _AsyncBatchWriter(self.async_client)
         for put in pending:
             keep = 0
             if put.op.value is None:
-                await writer.aadd("delete", items.document(put.item_id))
+                await writer.add("delete", items.document(put.item_id))
             else:
                 keep = len(put.texts)
                 for kind, ref, data in self._put_writes(
                     put, vectors_by_text, collections, now
                 ):
-                    await writer.aadd(kind, ref, data)
+                    await writer.add(kind, ref, data)
             if self._embeddings is not None:
                 leftover = self._leftover_vectors_query(vectors, put.item_id, keep)
                 for snapshot in [snap async for snap in leftover.stream()]:
-                    await writer.aadd("delete", snapshot.reference)
-        await writer.aflush()
+                    await writer.add("delete", snapshot.reference)
+        await writer.flush()
 
     async def asweep_ttl(self) -> int:
         """Delete the items that have expired; see `sweep_ttl`."""
@@ -1279,12 +1203,12 @@ class FirestoreStore(BaseStore):
         items, vectors = self._collections(self.async_client)
         now = _utcnow()
         expired = FieldFilter("expires_at", "<=", now)
-        writer = _AsyncWriter(self.async_client)
+        writer = _AsyncBatchWriter(self.async_client)
         deleted = 0
         async for snapshot in items.where(filter=expired).select([_NAME]).stream():
             deleted += 1
-            await writer.aadd("delete", snapshot.reference)
+            await writer.add("delete", snapshot.reference)
         async for snapshot in vectors.where(filter=expired).select([_NAME]).stream():
-            await writer.aadd("delete", snapshot.reference)
-        await writer.aflush()
+            await writer.add("delete", snapshot.reference)
+        await writer.flush()
         return deleted

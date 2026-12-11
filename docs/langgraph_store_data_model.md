@@ -87,7 +87,7 @@ precision.
 | Method | Calls |
 |---|---|
 | `get` | One batch get. All the gets of a `batch` share it. |
-| `put` | One commit: the item's vector documents, if any, then the item document. All the puts of a `batch` share commits of up to 500 writes. A store with an index also runs one key-only query per item, for vectors left over from an earlier put. |
+| `put` | One commit: the item's vector documents, if any, then the item document. All the puts of a `batch` share commits of up to 500 writes and about 8 MB, counted in UTF-8 bytes. A store with an index also runs one key-only query per item, for vectors left over from an earlier put. |
 | `delete` | Same as `put`: the item is deleted in the commit, and its vectors are found by the same key-only query. |
 | `search` without `filter` | One query on the ID range, with the offset and limit applied by Firestore. A store that omits expired items reads pages instead, as with a filter. |
 | `search` with `filter` | Queries on the ID range, 100 items per page. The filter is applied to the items read, until `limit` items pass it. |
